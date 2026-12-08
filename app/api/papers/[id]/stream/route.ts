@@ -1,10 +1,12 @@
 import { errorResponse, loadPaper } from "@/lib/api";
+import { Paper, type PaperRecord } from "@/lib/models/Paper";
 import { needsWorker, processJob } from "@/lib/paper/runner";
 import { toPaperView } from "@/lib/paper/serialize";
 
 export const maxDuration = 60;
 
-const POLL_MS = 1200;
+/** Each poll reads ~200 bytes (the full paper only when it changed), so it can run often. */
+const POLL_MS = 800;
 /** Close before the platform timeout; EventSource reconnects automatically. */
 const STREAM_MS = 50_000;
 
@@ -43,11 +45,16 @@ export async function GET(req: Request, ctx: RouteContext<"/api/papers/[id]">) {
       let worker: Promise<void> | null = null;
       try {
         while (!closed && Date.now() - started < STREAM_MS) {
-          const paper = await loadPaper(id);
+          // Poll a few bytes; read the whole paper only when it changed. Re-reading the full record
+          // every poll competed with the job's own reads and writes on a slow link.
+          let paper = await Paper.findById(id, { status: 1, lockedUntil: 1, updatedAt: 1 }).lean<Pick<PaperRecord, "status" | "lockedUntil" | "updatedAt">>();
+          if (!paper) throw new Error("Paper not found");
           const updated = new Date(paper.updatedAt).toISOString();
           if (updated !== lastUpdated) {
-            lastUpdated = updated;
-            send("paper", toPaperView(paper));
+            const full = await loadPaper(id);
+            lastUpdated = new Date(full.updatedAt).toISOString();
+            send("paper", toPaperView(full));
+            paper = full;
           }
           if (paper.status === "done" || paper.status === "failed") {
             send("end", { status: paper.status });

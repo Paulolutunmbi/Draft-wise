@@ -26,7 +26,7 @@ export function buildTables(refSources: KeyedSource[], sections: { heading: stri
       const s = byKey.get(e.key)!;
       return [authorPart(e.parenthetical), e.yearLabel, s.title, s.venue || s.publisher || "—"];
     }),
-    note: `Listed in reference-list order. ${refSources.filter((s) => s.verifiedVia !== "user").length} of ${refSources.length} sources were verified against Crossref or doi.org.`,
+    note: `Listed in reference-list order. ${refSources.filter((s) => s.verifiedVia !== "user").length} of ${refSources.length} sources were verified against Crossref, doi.org or OpenAlex.`,
   };
 
   const allCited = new Set<string>();

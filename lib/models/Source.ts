@@ -6,7 +6,7 @@ const SourceSchema = new Schema(
     doi: { type: String, required: true, unique: true },
     titleKey: { type: String, index: true },
     record: { type: Schema.Types.Mixed, required: true },
-    verifiedVia: { type: String, enum: ["crossref", "doi.org", "user"], required: true },
+    verifiedVia: { type: String, enum: ["crossref", "doi.org", "openalex", "user"], required: true },
     verifiedAt: { type: Date, default: Date.now },
   },
   { timestamps: true },

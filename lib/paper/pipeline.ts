@@ -2,15 +2,16 @@ import "server-only";
 import type { UpdateQuery } from "mongoose";
 import { z } from "zod";
 import { env } from "@/lib/env";
-import { completeJson, complete, resolveProvider } from "@/lib/llm";
+import { completeJson, complete, parallelCallsFor, resolveProvider } from "@/lib/llm";
 import { Paper, type PaperRecord } from "@/lib/models/Paper";
+import { annotate, currentRecorder, Recorder, summarize, summarizeTokens, timed, withRecorder } from "@/lib/perf/timing";
 import { buildCitationIndex } from "@/lib/scholarly/apa";
 import { aggregateSources, cacheSources } from "@/lib/scholarly/aggregator";
 import { keywordQuery, titleKey } from "@/lib/scholarly/normalize";
 import type { KeyedSource, VerifiedSource } from "@/lib/scholarly/types";
 import { resolveUserReferences } from "@/lib/scholarly/userRefs";
-import { checkCitations, renderCitations, stripInvalidCitations, stripMarkers, type CitationIndex } from "./citations";
-import { abstractPrompt, outlinePrompt, sectionPrompt } from "./prompts";
+import { checkCitations, renderCitations, repairCitations, stripInvalidCitations, stripMarkers, type CitationIndex } from "./citations";
+import { abstractPrompt, fitPrompt, outlinePrompt, sectionPrompt } from "./prompts";
 import { PAPER_LENGTHS, type LogEntry, type SectionState, type ValidationReport } from "./types";
 
 /** Errors that retrying won't fix (bad config, no sources): fail the job immediately. */
@@ -22,10 +23,13 @@ export class FatalJobError extends Error {
 }
 
 const MIN_SOURCES = 3;
-/** Writing attempts per section when citations fail validation. */
-const MAX_SECTION_ATTEMPTS = 3;
-/** Regenerations per section triggered by uncited references. */
-const MAX_COVERAGE_REVISIONS = 2;
+/**
+ * LLM rewrites per section, for citation problems and reference coverage together. Problems that
+ * can be fixed without the model are repaired deterministically first (see repairCitations); what
+ * a rewrite can't fix is stripped, and references still uncited are pruned from the list.
+ */
+const MAX_REWRITES = 1;
+const rewritesOf = (s: SectionState) => s.rewrites ?? 0;
 
 type Lean = Omit<PaperRecord, "save">;
 
@@ -35,8 +39,16 @@ export function citationIndexFor(sources: KeyedSource[]): CitationIndex {
 
 async function save(p: Lean, set: Partial<PaperRecord> & Record<string, unknown>, log?: Omit<LogEntry, "at">) {
   const update: UpdateQuery<PaperRecord> = { $set: set };
-  if (log) update.$push = { log: { $each: [{ ...log, at: new Date().toISOString() }], $slice: -200 } };
+  const push: Record<string, unknown> = {};
+  if (log) push.log = { $each: [{ ...log, at: new Date().toISOString() }], $slice: -200 };
+  // Timing spans travel with the step's own write, so instrumentation adds no extra round trips.
+  const timings = currentRecorder()?.drain() ?? [];
+  if (timings.length) push.timings = { $each: timings, $slice: -1000 };
+  if (Object.keys(push).length) update.$push = push;
+  const at = Date.now();
+  const t0 = performance.now();
   await Paper.updateOne({ _id: p._id }, update);
+  currentRecorder()?.add({ stage: "db", label: "paper update", ms: Math.round(performance.now() - t0), at });
 }
 
 function sectionsProgress(sections: SectionState[]) {
@@ -52,15 +64,24 @@ async function stepSources(p: Lean) {
   const query = o.searchQuery?.trim() || keywordQuery(o.topic);
   await save(p, { message: `Searching OpenAlex${env.semanticScholarKey ? " and Semantic Scholar" : ""} for "${query}"…`, progress: 3 });
 
-  const [agg, user] = await Promise.all([aggregateSources(query, { count: o.sourceCount }), resolveUserReferences(o.userReferences)]);
+  const [agg, user] = await Promise.all([
+    aggregateSources(query, { count: o.sourceCount }),
+    timed("userRefs", "pasted references", async () => {
+      const r = await resolveUserReferences(o.userReferences);
+      annotate(`${r.sources.length} resolved`);
+      return r;
+    }),
+  ]);
   let found = agg.sources;
   const warnings = [...agg.warnings];
+  const cacheWrites = [agg.cached];
 
   // A long auto-derived query can be too narrow; broaden once if we came up short.
   if (found.length < Math.ceil(o.sourceCount / 2) && !o.searchQuery) {
     const broader = keywordQuery(o.topic, 4);
     if (broader !== query) {
       const more = await aggregateSources(broader, { count: o.sourceCount });
+      cacheWrites.push(more.cached);
       const have = new Set(found.map((s) => s.doi));
       found = [...found, ...more.sources.filter((s) => !have.has(s.doi))].slice(0, o.sourceCount);
       warnings.push(`Search was broadened to "${broader}".`);
@@ -82,14 +103,18 @@ async function stepSources(p: Lean) {
     );
   }
 
-  await cacheSources(user.sources.filter((s) => s.doi && s.verifiedVia !== "user")).catch(() => {});
   const sources: KeyedSource[] = combined.map((s, i) => ({ ...s, key: `S${i + 1}` }));
   const nUser = sources.filter((s) => s.origin === "user").length;
-  await save(
-    p,
-    { sources, stage: "outline", progress: 12, message: "Sources verified. Planning the outline…", warnings: [...warnings, ...user.warnings] },
-    { level: "info", message: `Verified ${sources.length} sources (${nUser} from your references${agg.fromCache ? ", search served from cache" : ""}).` },
-  );
+  // Cache writes run alongside the step's own save instead of before it.
+  await Promise.all([
+    ...cacheWrites,
+    timed("cache", "cache user references", () => cacheSources(user.sources.filter((s) => s.doi && s.verifiedVia !== "user")).catch(() => {})),
+    save(
+      p,
+      { sources, stage: "outline", progress: 12, message: "Sources verified. Planning the outline…", warnings: [...warnings, ...user.warnings] },
+      { level: "info", message: `Verified ${sources.length} sources (${nUser} from your references${agg.fromCache ? ", search served from cache" : ""}).` },
+    ),
+  ]);
 }
 
 // ---------------------------------------------------------------------------
@@ -116,7 +141,10 @@ async function stepOutline(p: Lean) {
   const index = citationIndexFor(p.sources);
   const valid = new Set(p.sources.map((s) => s.key));
   const { system, prompt } = outlinePrompt(p.options, p.sources, index);
-  const outline = await completeJson({ provider, task: "paper", system, prompt, temperature: 0.5, maxTokens: 2500 }, (v) => OutlineSchema.parse(v));
+  const fit = (max: number) => fitPrompt((level) => outlinePrompt(p.options, p.sources, index, level), max);
+  const outline = await timed("outline", "outline", () =>
+    completeJson({ provider, task: "paper", system, prompt, fit, temperature: 0.5, maxTokens: 2500 }, (v) => OutlineSchema.parse(v)),
+  );
 
   const secs = outline.sections.filter((s) => !/^(abstract|references?|bibliography)$/i.test(s.heading.trim()));
   // Keep only real keys; make sure every source is assigned somewhere (body sections first).
@@ -149,45 +177,93 @@ async function stepOutline(p: Lean) {
 }
 
 // ---------------------------------------------------------------------------
-// Step 3: sections (one per step), validated as they are written
+// Step 3: sections, written in parallel waves and validated as they are written
+
+/**
+ * The sections to write in this step: up to `size` pending ones, in outline order (see stepSection).
+ * Sections only depend on the shared outline and source list, so they can be written at the same
+ * time; the final section (the conclusion) waits until every other section is written, so it can
+ * pick up where the body ends.
+ */
+export function nextWave(sections: Pick<SectionState, "status">[], size: number): number[] {
+  const pending = sections.map((s, i) => (s.status === "pending" ? i : -1)).filter((i) => i >= 0);
+  const last = sections.length - 1;
+  const ready = pending.filter((i) => i !== last || pending.length === 1);
+  return ready.slice(0, Math.max(1, size));
+}
 
 async function stepSection(p: Lean) {
-  const i = p.sections.findIndex((s) => s.status === "pending");
-  if (i === -1) {
+  // MAX_CONCURRENT_LLM_CALLS sections at once on Gemini; one at a time when the calls go to Groq.
+  const provider = (p.provider as "groq" | "gemini" | undefined) ?? resolveProvider("paper");
+  const wave = nextWave(p.sections, parallelCallsFor(provider, "paper"));
+  if (!wave.length) {
     await save(p, { stage: "validate", progress: 82, message: "Checking that every reference is cited…" });
     return;
   }
+  // Each section is saved as soon as it is written, so the UI shows it without waiting for the wave.
+  const sections = [...p.sections];
+  const writing = new Set(wave);
+  const results = await Promise.allSettled(
+    wave.map((i) =>
+      writeSection(p, i, (i2, next) => {
+        sections[i2] = next;
+        writing.delete(i2);
+        return sections;
+      }, writing),
+    ),
+  );
+  const failed = results.find((r): r is PromiseRejectedResult => r.status === "rejected");
+  if (failed) throw failed.reason;
+}
+
+async function writeSection(
+  p: Lean,
+  i: number,
+  settle: (i: number, next: SectionState) => SectionState[],
+  writing: Set<number>,
+) {
   const sec = p.sections[i];
   const provider = (p.provider as "groq" | "gemini" | undefined) ?? resolveProvider("paper");
   const index = citationIndexFor(p.sources);
-  const { system, prompt } = sectionPrompt({ o: p.options, title: p.title ?? p.options.topic, sections: p.sections, i, sources: p.sources, index });
-  const text = (await complete({ provider, task: "paper", system, prompt, temperature: 0.7, maxTokens: Math.min(8000, Math.round(sec.targetWords * 2.2) + 600) }))
+  const args = { o: p.options, title: p.title ?? p.options.topic, sections: p.sections, i, sources: p.sources, index };
+  const { system, prompt } = sectionPrompt(args);
+  const fit = (max: number) => fitPrompt((compact) => sectionPrompt({ ...args, compact }), max);
+  const kind = sec.mustCite.length ? "coverage revision" : sec.issues.length ? "citation rewrite" : "first draft";
+  const raw = (
+    await timed("section", `${sec.heading} [${kind}]`, () =>
+      complete({ provider, task: "paper", system, prompt, fit, temperature: 0.7, maxTokens: Math.min(8000, Math.round(sec.targetWords * 2.2) + 600) }),
+    )
+  )
     .replace(/^\s*#{1,3}\s*.*\n/, (line) => (line.toLowerCase().includes(sec.heading.toLowerCase()) ? "" : line)) // drop echoed heading
     .trim();
 
-  const check = checkCitations(text, index);
-  const attempts = sec.attempts + 1;
+  const { text, check, repaired } = await timed("citations", `check “${sec.heading}”`, async () => {
+    const before = checkCitations(raw, index).invalid.length;
+    const text = repairCitations(raw, index);
+    const check = checkCitations(text, index);
+    return { text, check, repaired: before - check.invalid.length };
+  });
+  const fixed = repaired > 0 ? ` ${repaired} citation marker(s) repaired automatically.` : "";
   let next: SectionState;
   let log: Omit<LogEntry, "at">;
 
-  if (check.invalid.length && attempts < MAX_SECTION_ATTEMPTS) {
-    next = { ...sec, content: sec.mustCite.length ? sec.content : text, attempts, issues: check.invalid.slice(0, 12), status: "pending" };
-    log = { level: "warn", message: `“${sec.heading}”: ${check.invalid.length} citation problem(s) found, regenerating (attempt ${attempts + 1}).` };
+  if (check.invalid.length && rewritesOf(sec) < MAX_REWRITES) {
+    // One rewrite that edits this draft; the prompt shows it with the problems to fix.
+    next = { ...sec, content: text, attempts: sec.attempts + 1, rewrites: rewritesOf(sec) + 1, issues: check.invalid.slice(0, 12), mustCite: [], status: "pending" };
+    log = { level: "warn", message: `“${sec.heading}”: ${check.invalid.length} citation problem(s) found, revising once.${fixed}` };
   } else {
     const content = check.invalid.length ? stripInvalidCitations(text, index) : text;
     next = { ...sec, content, attempts: 0, issues: [], mustCite: [], status: "done" };
     log = check.invalid.length
-      ? { level: "warn", message: `“${sec.heading}”: removed ${check.invalid.length} citation(s) that could not be verified after ${attempts} attempts.` }
-      : { level: "info", message: `“${sec.heading}” written (${check.citedKeys.size} sources cited).` };
+      ? { level: "warn", message: `“${sec.heading}”: removed ${check.invalid.length} citation(s) that could not be verified.${fixed}` }
+      : { level: "info", message: `“${sec.heading}” written (${check.citedKeys.size} sources cited).${fixed}` };
   }
 
-  const sections = p.sections.map((s, j) => (j === i ? next : s));
+  const sections = settle(i, next);
+  const inFlight = [...writing].map((j) => `“${sections[j].heading}”`);
   const upcoming = sections.find((s) => s.status === "pending");
-  await save(
-    p,
-    { [`sections.${i}`]: next, progress: sectionsProgress(sections), message: upcoming ? `Writing “${upcoming.heading}”…` : "Checking that every reference is cited…" },
-    log,
-  );
+  const message = inFlight.length ? `Writing ${inFlight.join(" and ")}…` : upcoming ? `Writing “${upcoming.heading}”…` : "Checking that every reference is cited…";
+  await save(p, { [`sections.${i}`]: next, progress: sectionsProgress(sections), message }, log);
 }
 
 // ---------------------------------------------------------------------------
@@ -208,18 +284,18 @@ function citedAcross(p: Lean, index: CitationIndex) {
 
 async function stepValidate(p: Lean) {
   const index = citationIndexFor(p.sources);
-  const { cited } = citedAcross(p, index);
+  const { cited } = await timed("citations", "reference coverage check", async () => citedAcross(p, index));
   const uncited = p.sources.map((s) => s.key).filter((k) => !cited.has(k));
 
   // Group uncited keys by the section that should absorb them.
   const groups = new Map<number, string[]>();
   const bodyIdx = p.sections.map((_, j) => j).filter((j) => p.sections.length <= 2 || (j > 0 && j < p.sections.length - 1));
   for (const key of uncited) {
-    const eligible = (js: number[]) => js.filter((j) => p.sections[j].revisions < MAX_COVERAGE_REVISIONS);
+    const eligible = (js: number[]) => js.filter((j) => rewritesOf(p.sections[j]) < MAX_REWRITES);
     const owners = eligible(p.sections.map((s, j) => (s.sourceKeys.includes(key) ? j : -1)).filter((j) => j >= 0));
     const pool = owners.length ? owners : eligible(bodyIdx);
     if (!pool.length) continue; // exhausted: pruned at finalisation
-    const target = pool.sort((a, b) => p.sections[a].revisions - p.sections[b].revisions)[0];
+    const target = pool.sort((a, b) => rewritesOf(p.sections[a]) - rewritesOf(p.sections[b]))[0];
     groups.set(target, [...(groups.get(target) ?? []), key]);
   }
 
@@ -232,14 +308,16 @@ async function stepValidate(p: Lean) {
     return;
   }
 
-  const [j, keys] = [...groups.entries()][0];
-  const sec = p.sections[j];
-  const next: SectionState = { ...sec, status: "pending", mustCite: keys, revisions: sec.revisions + 1, attempts: 0, issues: [] };
-  await save(
-    p,
-    { [`sections.${j}`]: next, stage: "sections", message: `Revising “${sec.heading}” to cite ${keys.join(", ")}…` },
-    { level: "warn", message: `Reference check: ${uncited.length} uncited source(s). Regenerating “${sec.heading}” to cite ${keys.join(", ")}.` },
-  );
+  // Every revision is scheduled at once; the next section waves write them in parallel.
+  const set: Record<string, unknown> = { stage: "sections" };
+  const plan: string[] = [];
+  for (const [j, keys] of groups) {
+    const sec = p.sections[j];
+    set[`sections.${j}`] = { ...sec, status: "pending", mustCite: keys, revisions: sec.revisions + 1, rewrites: rewritesOf(sec) + 1, attempts: 0, issues: [] } satisfies SectionState;
+    plan.push(`“${sec.heading}” to cite ${keys.join(", ")}`);
+  }
+  set.message = `Revising ${plan.join("; ")}…`;
+  await save(p, set, { level: "warn", message: `Reference check: ${uncited.length} uncited source(s). Revising ${plan.join("; ")}.` });
 }
 
 // ---------------------------------------------------------------------------
@@ -251,8 +329,12 @@ async function stepAbstract(p: Lean) {
   const provider = (p.provider as "groq" | "gemini" | undefined) ?? resolveProvider("paper");
   const index = citationIndexFor(p.sources);
   const body = p.sections.map((s) => `## ${s.heading}\n${renderCitations(s.content, index)}`).join("\n\n");
-  const { system, prompt } = abstractPrompt(p.options, p.title ?? p.options.topic, body);
-  const out = await completeJson({ provider, task: "paper", system, prompt, temperature: 0.4, maxTokens: 1200 }, (v) => AbstractSchema.parse(v));
+  const title = p.title ?? p.options.topic;
+  const { system, prompt } = abstractPrompt(p.options, title, body);
+  const fit = (max: number) => fitPrompt((level) => abstractPrompt(p.options, title, body, level), max);
+  const out = await timed("abstract", "abstract", () =>
+    completeJson({ provider, task: "paper", system, prompt, fit, temperature: 0.4, maxTokens: 1200 }, (v) => AbstractSchema.parse(v)),
+  );
   const abstract = stripInvalidCitations(stripMarkers(out.abstract.trim()), new Map());
   await save(
     p,
@@ -266,7 +348,7 @@ async function stepAbstract(p: Lean) {
 
 async function stepFinalize(p: Lean) {
   const index = citationIndexFor(p.sources);
-  const { cited, invalid, total } = citedAcross(p, index);
+  const { cited, invalid, total } = await timed("finalize", "final citation check", async () => citedAcross(p, index));
   const references = p.sources.map((s) => s.key).filter((k) => cited.has(k));
   const pruned = p.sources.map((s) => s.key).filter((k) => !cited.has(k));
 
@@ -292,8 +374,68 @@ async function stepFinalize(p: Lean) {
   );
 }
 
+// ---------------------------------------------------------------------------
+// Timing: one recorder per paper in this process; spans are persisted with each step's write.
+
+const recorders = new Map<string, Recorder>();
+
+export function recorderFor(id: unknown): Recorder {
+  const key = String(id);
+  let rec = recorders.get(key);
+  if (!rec) recorders.set(key, (rec = new Recorder()));
+  return rec;
+}
+
+/**
+ * Print the paper's timing table and its token use by provider and stage (input and output tokens,
+ * calls), and persist any spans not yet written. Called when a paper finishes or fails for good.
+ */
+export async function reportPaperSummary(p: Pick<Lean, "_id" | "title" | "options" | "startedAt" | "timings">) {
+  await reportTimings(p, recorderFor(p._id));
+}
+
+async function reportTimings(p: Pick<Lean, "_id" | "title" | "options" | "startedAt" | "timings">, rec: Recorder) {
+  const leftover = rec.drain();
+  // Workers read the record without its timings (see STEP_FIELDS); fetch them once here.
+  const stored =
+    p.timings ??
+    (await Promise.resolve()
+      .then(() => Paper.findById(p._id, { timings: 1 }).lean<Pick<PaperRecord, "timings">>())
+      .then((d) => d?.timings ?? [])
+      .catch(() => []));
+  const entries = [...stored, ...leftover];
+  const start = p.startedAt ? new Date(p.startedAt).getTime() : Math.min(...entries.map((e) => e.at));
+  const summary = summarize(entries, Date.now() - start);
+  const tokens = summarizeTokens(entries);
+  console.info(`[timing] paper ${String(p._id)} “${p.title ?? p.options.topic}”
+${summary.table}`);
+  console.info(`[tokens] paper ${String(p._id)} “${p.title ?? p.options.topic}”: ${tokens.total.calls} LLM calls, ${tokens.total.input.toLocaleString("en-US")} input + ${tokens.total.output.toLocaleString("en-US")} output tokens
+${tokens.table}`);
+  if (leftover.length) await Paper.updateOne({ _id: p._id }, { $push: { timings: { $each: leftover, $slice: -1000 } } }).catch(() => {});
+  recorders.delete(String(p._id));
+}
+
 /** Run the next step of the job. Returns true if more work remains. */
 export async function runStep(p: Lean): Promise<boolean> {
+  const rec = recorderFor(p._id);
+  const stage = p.stage;
+  const at = Date.now();
+  const t0 = performance.now();
+  let ok = false;
+  try {
+    const more = await withRecorder(rec, () => runStage(p));
+    ok = true;
+    if (!more && stage === "finalize") {
+      rec.add({ stage: "step", label: stage, ms: Math.round(performance.now() - t0), at });
+      await reportTimings(p, rec);
+    }
+    return more;
+  } finally {
+    if (!(ok && stage === "finalize")) rec.add({ stage: "step", label: ok ? stage : `${stage} (failed)`, ms: Math.round(performance.now() - t0), at });
+  }
+}
+
+async function runStage(p: Lean): Promise<boolean> {
   switch (p.stage) {
     case "sources":
       await stepSources(p);

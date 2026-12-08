@@ -1,10 +1,10 @@
 import "server-only";
 import { createHash } from "node:crypto";
 import { connectDb, isDbConfigured } from "@/lib/db";
-import { mapLimit } from "@/lib/http";
+import { annotate, timed } from "@/lib/perf/timing";
 import { SearchCache, Source } from "@/lib/models/Source";
 import { resolveDoi } from "./crossref";
-import { hasCompleteMetadata, titleKey, tokenize } from "./normalize";
+import { hasCompleteMetadata, isCiteReady, titleKey, tokenize } from "./normalize";
 import { searchOpenAlex } from "./openalex";
 import { searchSemanticScholar } from "./semanticscholar";
 import type { ScholarlyRecord, VerifiedSource } from "./types";
@@ -23,6 +23,8 @@ export interface AggregateResult {
   /** How many unique candidates the providers returned before verification. */
   candidates: number;
   fromCache: boolean;
+  /** Pending write of this result to the cache; await it alongside other work (never rejects). */
+  cached?: Promise<void>;
 }
 
 type Scored = ScholarlyRecord & { score: number };
@@ -95,52 +97,91 @@ export function rankRecords(records: ScholarlyRecord[], query: string, nowYear =
 }
 
 // ---------------------------------------------------------------------------
-// Verification against Crossref (or doi.org for non-Crossref DOIs).
+// Verification: every source is confirmed by its DOI. A record whose OpenAlex entry is already
+// complete enough to cite is used as is; the rest are resolved against Crossref (or doi.org for
+// non-Crossref DOIs). Candidates are checked best-first, a few at a time, until enough are verified.
 
-async function verifyCandidates(ranked: Scored[], count: number, warnings: string[]): Promise<VerifiedSource[]> {
+/** DOI lookups in flight at once. */
+export const VERIFY_CONCURRENCY = 5;
+
+/** Registry-verified DOIs we already hold (from earlier papers and searches), keyed by DOI. */
+type KnownSources = Map<string, VerifiedSource>;
+
+function mergeResolved(cand: Scored, resolved: ScholarlyRecord & { verifiedVia: VerifiedSource["verifiedVia"] }): VerifiedSource | null {
+  // Authoritative fields from the DOI registry; keep provider extras (abstract, citations, rank).
+  const merged: ScholarlyRecord = {
+    ...resolved,
+    abstract: resolved.abstract && resolved.abstract.length > (cand.abstract?.length ?? 0) ? resolved.abstract : cand.abstract,
+    citedByCount: Math.max(resolved.citedByCount ?? 0, cand.citedByCount ?? 0) || undefined,
+    // Non-Crossref DOIs (DataCite: Zenodo, arXiv, …) are standalone works: the provider's
+    // "venue" is a repository name, which APA treats as the publisher, not a journal.
+    venue: resolved.verifiedVia === "crossref" ? (resolved.venue ?? cand.venue) : resolved.venue,
+    providers: [...new Set([...cand.providers, ...resolved.providers])],
+    providerRank: cand.providerRank,
+  };
+  if (!hasCompleteMetadata(merged)) return null;
+  return { ...merged, year: merged.year!, verifiedVia: resolved.verifiedVia, origin: "search", score: cand.score };
+}
+
+/** Rank of a verification route when the same work turns up twice: registry-confirmed first. */
+const viaRank = (v: VerifiedSource["verifiedVia"]) => (v === "crossref" ? 3 : v === "openalex" ? 2 : v === "doi.org" ? 1 : 0);
+
+async function verifyCandidates(ranked: Scored[], count: number, warnings: string[], known: KnownSources = new Map()): Promise<VerifiedSource[]> {
   const verified: VerifiedSource[] = [];
-  const pool = ranked.filter((r) => r.doi);
-  const maxChecks = Math.min(pool.length, Math.max(count * 3, count + 10));
+  const pool = ranked.filter((r) => r.doi).slice(0, Math.max(count * 3, count + 10));
   let failures = 0;
+  let lookups = 0;
+  let fromOpenAlex = 0;
+  let fromCache = 0;
 
-  for (let i = 0; i < maxChecks && verified.length < count; i += 6) {
-    const batch = pool.slice(i, Math.min(i + 6, maxChecks));
-    const results = await mapLimit(batch, 6, async (cand) => {
-      try {
-        return { cand, resolved: await resolveDoi(cand.doi!) };
-      } catch {
-        failures++;
-        return { cand, resolved: null };
-      }
-    });
-    for (const { cand, resolved } of results) {
-      if (!resolved) continue;
-      // Authoritative fields from the DOI registry; keep provider extras (abstract, citations, rank).
-      const merged: ScholarlyRecord = {
-        ...resolved,
-        abstract: resolved.abstract && resolved.abstract.length > (cand.abstract?.length ?? 0) ? resolved.abstract : cand.abstract,
-        citedByCount: Math.max(resolved.citedByCount ?? 0, cand.citedByCount ?? 0) || undefined,
-        // Non-Crossref DOIs (DataCite: Zenodo, arXiv, …) are standalone works: the provider's
-        // "venue" is a repository name, which APA treats as the publisher, not a journal.
-        venue: resolved.verifiedVia === "crossref" ? (resolved.venue ?? cand.venue) : resolved.venue,
-        providers: [...new Set([...cand.providers, ...resolved.providers])],
-        providerRank: cand.providerRank,
-      };
-      if (!hasCompleteMetadata(merged)) continue;
-      if (verified.some((v) => v.doi === merged.doi)) continue;
-      const entry: VerifiedSource = { ...merged, year: merged.year!, verifiedVia: resolved.verifiedVia, origin: "search", score: cand.score };
-      // Same work under several DOIs (repository versions, preprint + article): keep one,
-      // preferring the Crossref-registered (usually the published) version.
-      const tk = titleKey(entry.title);
-      const dup = tk.length >= 20 ? verified.findIndex((v) => titleKey(v.title) === tk) : -1;
-      if (dup >= 0) {
-        if (verified[dup].verifiedVia !== "crossref" && entry.verifiedVia === "crossref") verified[dup] = { ...entry, score: verified[dup].score };
-        continue;
-      }
-      verified.push(entry);
+  const add = (entry: VerifiedSource) => {
+    if (verified.some((v) => v.doi === entry.doi)) return;
+    // Same work under several DOIs (repository versions, preprint + article): keep one,
+    // preferring the Crossref-registered (usually the published) version.
+    const tk = titleKey(entry.title);
+    const dup = tk.length >= 20 ? verified.findIndex((v) => titleKey(v.title) === tk) : -1;
+    if (dup >= 0) {
+      if (viaRank(entry.verifiedVia) > viaRank(verified[dup].verifiedVia)) verified[dup] = { ...entry, score: verified[dup].score };
+      return;
     }
-  }
+    verified.push(entry);
+  };
+
+  const verifyOne = async (cand: Scored): Promise<VerifiedSource | null> => {
+    const cached = known.get(cand.doi!);
+    if (cached) {
+      fromCache++;
+      return mergeResolved(cand, cached);
+    }
+    if (cand.providers.includes("openalex") && isCiteReady(cand)) {
+      fromOpenAlex++;
+      // eslint-disable-next-line @typescript-eslint/no-unused-vars -- drop the ranking score field
+      const { score: _s, ...record } = cand;
+      return { ...record, year: cand.year!, verifiedVia: "openalex", origin: "search", score: cand.score };
+    }
+    lookups++;
+    try {
+      const resolved = await resolveDoi(cand.doi!);
+      return resolved ? mergeResolved(cand, resolved) : null;
+    } catch {
+      failures++;
+      return null;
+    }
+  };
+
+  // Best-first sliding window: stop starting lookups once enough sources are verified.
+  let next = 0;
+  await Promise.all(
+    Array.from({ length: Math.min(VERIFY_CONCURRENCY, pool.length) }, async () => {
+      while (verified.length < count && next < pool.length) {
+        const entry = await verifyOne(pool[next++]);
+        if (entry) add(entry);
+      }
+    }),
+  );
+
   if (failures > 0) warnings.push(`${failures} DOI lookup(s) failed and were skipped.`);
+  annotate(`${count} needed: ${lookups} registry lookups, ${fromOpenAlex} complete in OpenAlex, ${fromCache} already verified (${pool.length} DOI candidates)`);
   return verified.sort((a, b) => b.score - a.score).slice(0, count);
 }
 
@@ -169,6 +210,33 @@ async function readCache(key: string, query: string): Promise<AggregateResult | 
   } catch {
     return null;
   }
+}
+
+/** How long a DOI verified by an earlier search stays trusted without a new registry lookup. */
+const KNOWN_SOURCE_TTL_MS = 30 * 24 * 3600_000;
+
+/**
+ * Registry-verified sources already in the shared Source collection for these DOIs. Papers in a
+ * batch of related topics share many candidates, so later papers skip most lookups. Best-effort.
+ */
+async function readKnownSources(dois: string[]): Promise<KnownSources> {
+  const known: KnownSources = new Map();
+  if (!dois.length || !isDbConfigured()) return known;
+  try {
+    await connectDb();
+    const docs = await Source.find({
+      doi: { $in: dois },
+      verifiedVia: { $in: ["crossref", "doi.org"] },
+      verifiedAt: { $gt: new Date(Date.now() - KNOWN_SOURCE_TTL_MS) },
+    }).lean();
+    for (const d of docs) {
+      const r = d.record as ScholarlyRecord;
+      if (r?.year) known.set(d.doi, { ...r, year: r.year, verifiedVia: d.verifiedVia, origin: "search", score: 0 });
+    }
+  } catch {
+    // no cache: look the DOIs up instead
+  }
+  return known;
 }
 
 /** Upsert verified sources into the shared Source collection. */
@@ -226,25 +294,51 @@ export async function aggregateSources(query: string, opts: AggregateOptions = {
   const key = cacheKey(q, count, opts.fromYear);
 
   if (opts.useCache !== false) {
-    const cached = await readCache(key, q);
+    const cached = await timed("cache", "search cache read", async () => {
+      const hit = await readCache(key, q);
+      annotate(hit ? "hit" : "miss");
+      return hit;
+    });
     if (cached) return cached;
   }
 
   const warnings: string[] = [];
   const [oa, s2] = await Promise.allSettled([
-    searchOpenAlex(q, { limit: Math.min(100, Math.max(25, count * 3)), fromYear: opts.fromYear }),
-    searchSemanticScholar(q, Math.min(100, count * 2)),
+    timed("search", "OpenAlex", async () => {
+      const r = await searchOpenAlex(q, { limit: Math.min(100, Math.max(25, count * 3)), fromYear: opts.fromYear });
+      annotate(`${r.length} results`);
+      return r;
+    }),
+    timed("search", "Semantic Scholar", async () => {
+      const r = await searchSemanticScholar(q, Math.min(100, count * 2));
+      annotate(`${r.length} results`);
+      return r;
+    }),
   ]);
   if (oa.status === "rejected") warnings.push(`OpenAlex search failed: ${(oa.reason as Error).message}`);
 
   const records = [...(oa.status === "fulfilled" ? oa.value : []), ...(s2.status === "fulfilled" ? s2.value : [])];
   const unique = dedupeRecords(records).filter(hasCompleteMetadata);
   const ranked = rankRecords(unique, q);
-  const sources = await verifyCandidates(ranked, count, warnings);
+  // Only DOIs that would need a registry lookup are worth a cache query.
+  const needLookup = ranked
+    .filter((r) => r.doi)
+    .slice(0, Math.max(count * 3, count + 10))
+    .filter((r) => !(r.providers.includes("openalex") && isCiteReady(r)))
+    .map((r) => r.doi!);
+  const known = needLookup.length
+    ? await timed("cache", "known DOIs", async () => {
+        const k = await readKnownSources(needLookup);
+        annotate(`${k.size} of ${needLookup.length} already verified`);
+        return k;
+      })
+    : new Map();
+  const sources = await timed("verify", `DOI verification (${count} wanted)`, () => verifyCandidates(ranked, count, warnings, known));
   if (sources.length < count) warnings.push(`Only ${sources.length} of ${count} requested sources could be verified for this query.`);
 
   const result: AggregateResult = { query: q, sources, warnings, candidates: unique.length, fromCache: false };
-  // Don't cache failures/empty results — they are likely transient.
-  if (sources.length) await writeCache(key, result);
+  // Don't cache failures/empty results — they are likely transient. The write runs while the caller
+  // carries on (writeCache never rejects).
+  if (sources.length) result.cached = timed("cache", "search cache write", () => writeCache(key, result));
   return result;
 }

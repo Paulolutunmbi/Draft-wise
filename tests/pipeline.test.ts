@@ -5,7 +5,17 @@
  */
 import assert from "node:assert/strict";
 import { before, describe, it } from "node:test";
+import { clock } from "@/lib/llm/limits";
 import type { PaperRecord } from "@/lib/models/Paper";
+
+// A fake clock: waits for Groq's tokens-per-minute room pass instantly but are still counted.
+let fakeNow = Date.now();
+const rateWaits: number[] = [];
+clock.now = () => fakeNow;
+clock.sleep = async (ms) => {
+  rateWaits.push(ms);
+  fakeNow += ms;
+};
 
 process.env.GROQ_API_KEY = "test-key";
 process.env.PAPER_PROVIDER = "groq";
@@ -26,11 +36,12 @@ const works = [1, 2, 3, 4, 5, 6].map((n) => ({
   cited_by_count: 10 * n,
   authorships: [{ author: { display_name: `Alex Author${n}` } }, { author: { display_name: `Sam Writer${n}` } }],
   primary_location: { source: { display_name: "Journal of Remote Work" } },
-  biblio: { volume: String(n), issue: "1", first_page: "1", last_page: "20" },
+  // w3 and w6 lack volume/pages in OpenAlex, so they need a Crossref lookup (w6's DOI doesn't resolve).
+  biblio: n === 3 || n === 6 ? {} : { volume: String(n), issue: "1", first_page: "1", last_page: "20" },
   abstract_inverted_index: { This: [0], study: [1], examines: [2], remote: [3], work: [4] },
 }));
 
-const calls = { llm: 0, sectionPrompts: [] as string[], models: new Set<string>() };
+const calls = { llm: 0, sectionPrompts: [] as string[], models: new Set<string>(), crossref: [] as number[], groqInFlight: 0, groqMaxInFlight: 0, groqRequestTokens: [] as number[] };
 
 function llmReply(system: string, user: string): string {
   calls.llm++;
@@ -74,6 +85,7 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   const cr = url.match(/^https:\/\/api\.crossref\.org\/works\/10\.1000\/w(\d)/);
   if (cr) {
     const n = Number(cr[1]);
+    calls.crossref.push(n);
     if (n === 6) return json({ status: "error" }, 404); // unresolvable DOI → must be dropped
     const w = works[n - 1];
     return json({
@@ -97,7 +109,16 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   if (url.startsWith("https://api.groq.com/")) {
     const body = JSON.parse(String(init?.body));
     calls.models.add(body.model);
-    return json({ choices: [{ message: { content: llmReply(body.messages[0].content, body.messages[1].content) }, finish_reason: "stop" }] });
+    calls.groqMaxInFlight = Math.max(calls.groqMaxInFlight, ++calls.groqInFlight);
+    await new Promise((r) => setTimeout(r, 5)); // give a parallel call the chance to overlap
+    calls.groqInFlight--;
+    const promptChars = body.messages[0].content.length + body.messages[1].content.length;
+    calls.groqRequestTokens.push(Math.ceil(promptChars / 3.3) + body.max_completion_tokens);
+    const content = llmReply(body.messages[0].content, body.messages[1].content);
+    return json({
+      choices: [{ message: { content }, finish_reason: "stop" }],
+      usage: { prompt_tokens: Math.ceil(promptChars / 4), completion_tokens: Math.ceil(content.length / 4) + 300 },
+    });
   }
   throw new Error(`Unexpected fetch: ${url}`);
 }) as typeof fetch;
@@ -106,7 +127,7 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
 
 let doc: PaperRecord;
 
-function applyUpdate(update: { $set?: Record<string, unknown>; $push?: { log?: { $each: unknown[] } } }) {
+function applyUpdate(update: { $set?: Record<string, unknown>; $push?: { log?: { $each: unknown[] }; timings?: { $each: unknown[] } } }) {
   const target = doc as unknown as Record<string, unknown>;
   for (const [k, v] of Object.entries(update.$set ?? {})) {
     const m = k.match(/^sections\.(\d+)$/);
@@ -114,6 +135,7 @@ function applyUpdate(update: { $set?: Record<string, unknown>; $push?: { log?: {
     else target[k] = v;
   }
   if (update.$push?.log) doc.log.push(...(update.$push.log.$each as PaperRecord["log"]));
+  if (update.$push?.timings) (doc.timings ??= []).push(...(update.$push.timings.$each as NonNullable<PaperRecord["timings"]>));
   doc.updatedAt = new Date();
 }
 
@@ -140,6 +162,7 @@ describe("generation pipeline (mocked HTTP)", () => {
       lockedUntil: null,
       failures: 0,
       sources: [],
+      timings: [],
       keywords: [],
       sections: [],
       references: [],
@@ -149,20 +172,52 @@ describe("generation pipeline (mocked HTTP)", () => {
     };
   });
 
+  const infoLines: string[] = [];
+
   it("runs every stage to a validated paper", async () => {
     let steps = 0;
-    while (await runStep(structuredClone(doc))) {
-      if (++steps > 40) assert.fail(`pipeline did not terminate; stage=${doc.stage}`);
+    const realInfo = console.info;
+    console.info = (...args: unknown[]) => void infoLines.push(args.join(" "));
+    try {
+      while (await runStep(structuredClone(doc))) {
+        if (++steps > 40) assert.fail(`pipeline did not terminate; stage=${doc.stage}`);
+      }
+    } finally {
+      console.info = realInfo;
     }
     assert.equal(doc.status, "done", doc.error);
     assert.equal(doc.stage, "done");
     assert.equal(doc.progress, 100);
   });
 
+  it("Groq: one call at a time, each under 8K tokens, waiting for tokens-per-minute room", () => {
+    assert.equal(calls.groqMaxInFlight, 1, "Groq calls never overlap");
+    assert.ok(calls.groqRequestTokens.length >= 6);
+    for (const t of calls.groqRequestTokens) assert.ok(t <= 8000, `request of ~${t} tokens`);
+    assert.ok(rateWaits.length > 0, "later calls waited for room under the 8K tokens-per-minute limit");
+    assert.ok(rateWaits.every((ms) => ms <= 60_000));
+  });
+
+  it("prints a per-paper token summary by provider and stage", () => {
+    const summary = infoLines.find((l) => l.startsWith("[tokens] paper"));
+    assert.ok(summary, "token summary printed");
+    assert.ok(summary.includes(`: ${calls.groqRequestTokens.length} LLM calls, `), summary);
+    assert.match(summary, /LLM calls, [\d,]+ input \+ [\d,]+ output tokens/);
+    for (const stage of ["outline", "section", "abstract"]) assert.match(summary, new RegExp(`groq\\s+\\| ${stage}\\b`));
+    assert.match(summary, /TOTAL/);
+  });
+
   it("verified sources: dropped the unresolvable DOI and keyed the rest", () => {
     assert.equal(doc.sources.length, 5);
-    assert.ok(doc.sources.every((s) => s.verifiedVia === "crossref" && s.doi !== "10.1000/w6"));
+    assert.ok(doc.sources.every((s) => s.doi !== "10.1000/w6"));
     assert.deepEqual(doc.sources.map((s) => s.key), ["S1", "S2", "S3", "S4", "S5"]);
+  });
+
+  it("verified sources: looked up only the DOIs whose OpenAlex record was incomplete", () => {
+    assert.deepEqual([...calls.crossref].sort(), [3, 6]);
+    const via = Object.fromEntries(doc.sources.map((s) => [s.doi, s.verifiedVia]));
+    assert.equal(via["10.1000/w3"], "crossref");
+    for (const n of [1, 2, 4, 5]) assert.equal(via[`10.1000/w${n}`], "openalex");
   });
 
   it("outline: dropped bogus keys and assigned every source", () => {
@@ -180,8 +235,10 @@ describe("generation pipeline (mocked HTTP)", () => {
     assert.ok(!doc.sections[0].content.includes("S99"));
   });
 
-  it("regenerated for coverage, then pruned the source that was never cited", () => {
-    assert.equal(doc.sections[1].revisions, 2);
+  it("regenerated for coverage once (one rewrite per section), then pruned the source that was never cited", () => {
+    assert.equal(doc.sections[1].revisions, 1);
+    assert.equal(calls.sectionPrompts.filter((h) => h === "Discussion").length, 2);
+    assert.ok(doc.sections.every((s) => (s.rewrites ?? 0) <= 1));
     assert.deepEqual(doc.validation?.prunedKeys, ["S5"]);
     assert.deepEqual(doc.validation?.invalidCitations, []);
     assert.deepEqual(doc.references, ["S1", "S2", "S3", "S4"]);

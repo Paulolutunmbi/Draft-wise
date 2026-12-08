@@ -112,11 +112,18 @@ const encodeDoi = (doi: string) => doi.split("/").map(encodeURIComponent).join("
  * elsewhere (e.g. DataCite), fall back to doi.org content negotiation (CSL-JSON).
  * Returns null if the DOI does not resolve.
  */
+/** Per-request timeout for DOI lookups: a slow registry must not hold up the paper. */
+export const DOI_LOOKUP_TIMEOUT_MS = 8_000;
+
 export async function resolveDoi(rawDoi: string): Promise<ResolvedRecord | null> {
   const doi = normalizeDoi(rawDoi);
   if (!doi) return null;
 
-  const res = await fetchWithRetry(withMailto(`${BASE}/works/${encodeDoi(doi)}`), { headers: headers() }, { label: "Crossref", retries: 3 });
+  const res = await fetchWithRetry(
+    withMailto(`${BASE}/works/${encodeDoi(doi)}`),
+    { headers: headers() },
+    { label: "Crossref", retries: 1, timeoutMs: DOI_LOOKUP_TIMEOUT_MS, maxRetryAfterMs: 5_000 },
+  );
   if (res.ok) {
     const body = (await res.json()) as { message: CslWork };
     return fromCsl(body.message, "crossref");
@@ -124,7 +131,11 @@ export async function resolveDoi(rawDoi: string): Promise<ResolvedRecord | null>
   await res.body?.cancel().catch(() => {});
   if (res.status !== 404) throw new HttpError(`Crossref responded ${res.status}`, res.status);
 
-  const csl = await fetchWithRetry(`https://doi.org/${encodeDoi(doi)}`, { headers: headers("application/vnd.citationstyles.csl+json") }, { label: "doi.org", retries: 2 });
+  const csl = await fetchWithRetry(
+    `https://doi.org/${encodeDoi(doi)}`,
+    { headers: headers("application/vnd.citationstyles.csl+json") },
+    { label: "doi.org", retries: 1, timeoutMs: DOI_LOOKUP_TIMEOUT_MS, maxRetryAfterMs: 5_000 },
+  );
   if (!csl.ok) {
     await csl.body?.cancel().catch(() => {});
     return null;

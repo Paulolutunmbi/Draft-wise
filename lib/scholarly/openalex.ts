@@ -91,7 +91,12 @@ export async function searchOpenAlex(query: string, opts: OpenAlexSearchOptions 
   const key = env.openAlexKey;
   if (key) params.set("api_key", key);
 
-  const data = await fetchJson<OpenAlexResponse>(`${BASE}/works?${params}`, { headers: { Accept: "application/json" } }, { label: "OpenAlex", retries: 4 });
+  // OpenAlex is the main provider, so it gets retries, but each attempt is capped at 8 s.
+  const data = await fetchJson<OpenAlexResponse>(
+    `${BASE}/works?${params}`,
+    { headers: { Accept: "application/json" } },
+    { label: "OpenAlex", retries: 2, timeoutMs: 8_000, maxRetryAfterMs: 5_000 },
+  );
   const results = data.results ?? [];
   return results.map((w, i) => toRecord(w, i, results.length)).filter((r) => r.title);
 }

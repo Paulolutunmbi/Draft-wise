@@ -5,7 +5,7 @@ import { normalizeDoi, splitName } from "@/lib/scholarly/normalize";
 import { rebuildAbstract } from "@/lib/scholarly/openalex";
 import { dedupeRecords, rankRecords } from "@/lib/scholarly/aggregator";
 import { parseApaReference } from "@/lib/scholarly/userRefs";
-import { checkCitations, renderCitations, stripInvalidCitations, toBlocks } from "@/lib/paper/citations";
+import { checkCitations, renderCitations, repairCitations, stripInvalidCitations, toBlocks } from "@/lib/paper/citations";
 import type { ScholarlyRecord } from "@/lib/scholarly/types";
 
 const src = (key: string, family: string[], year: number, title: string, extra: Partial<ScholarlyRecord> = {}) => ({
@@ -111,6 +111,15 @@ describe("citations", () => {
   it("strips invalid citations as a last resort", () => {
     const out = stripInvalidCitations("A [S1; S9]. B [S9]. C (Brown, 2018; Lee & Park, 2019).", index);
     assert.equal(out, "A [S1]. B. C (Lee & Park, 2019).");
+  });
+  it("repairs mis-bracketed markers and drops unknown keys next to valid ones, without a rewrite", () => {
+    const out = repairCitations("A (S2). B [S 3]. C (S1; @S2). D [S1; S9]. E [S9]. F (Brown, 2018). G (see S2 and others).", index);
+    assert.equal(out, "A [S2]. B [S3]. C [S1; @S2]. D [S1]. E [S9]. F (Brown, 2018). G (see S2 and others).");
+    // What it can't fix safely is left for the validator: a lone unknown key, an invented citation, prose.
+    assert.equal(checkCitations(out, index).invalid.length, 3);
+  });
+  it("never turns a marker with an unknown key into a citation", () => {
+    assert.equal(repairCitations("X (S9). Y (S2; S9).", index), "X (S9). Y (S2; S9).");
   });
   it("splits blocks and subheadings", () => {
     assert.deepEqual(toBlocks("### Sub\nPara one\ncontinues.\n\n**Bold** text."), [

@@ -88,6 +88,34 @@ export function checkCitations(text: string, index: CitationIndex): CitationChec
   return { citedKeys, invalid, total };
 }
 
+/** A bracket/parenthesis group made only of source keys, e.g. "(S3)", "(S3; @S4)", "[S3 ; S4 ]", "[ S3 ]". */
+const KEY_ONLY_GROUP = /[[(]\s*(@?\s*S\s?\d{1,3}(?:\s*[;,]\s*@?\s*S\s?\d{1,3})*)\s*[\])]/g;
+
+/**
+ * Deterministic fixes that need no rewrite and never change which source a claim is attributed to:
+ * - a marker typed with the wrong brackets or spacing ("(S3)", "[S 3]") becomes "[S3]" when every
+ *   key in it is a real source;
+ * - an unknown key inside a group that also cites real sources is dropped ("[S2; S99]" → "[S2]"),
+ *   so the claim keeps its valid citation.
+ * Anything else (a lone unknown key, a hand-typed author–date citation) is left for the validator.
+ */
+export function repairCitations(text: string, index: CitationIndex): string {
+  const saved: string[] = [];
+  const protect = (m: string) => `\u0000${saved.push(m) - 1}\u0000`;
+  let out = text.replace(MARKER, (all, group: string) => {
+    const keys = parseKeys(group);
+    const kept = keys.filter((k) => index.has(k.key));
+    if (!kept.length || kept.length === keys.length) return protect(all);
+    return protect(`[${kept.map((k) => (k.narrative ? "@" : "") + k.key).join("; ")}]`);
+  });
+  out = out.replace(KEY_ONLY_GROUP, (all, group: string) => {
+    const keys = parseKeys(group.replace(/\s+/g, "").replace(/;/g, ";"));
+    if (!keys.length || !keys.every((k) => index.has(k.key))) return all;
+    return protect(`[${keys.map((k) => (k.narrative ? "@" : "") + k.key).join("; ")}]`);
+  });
+  return out.replace(/\u0000(\d+)\u0000/g, (_m, i: string) => saved[Number(i)]);
+}
+
 /** Last-resort repair after retries: drop unknown keys, malformed markers and unverifiable citations. */
 export function stripInvalidCitations(text: string, index: CitationIndex): string {
   let out = text.replace(MARKER, (_all, group: string) => {

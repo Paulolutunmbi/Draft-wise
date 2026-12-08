@@ -91,6 +91,19 @@ export function hasCompleteMetadata(r: Pick<ScholarlyRecord, "title" | "year" | 
   );
 }
 
+/**
+ * True when a search record is complete enough to cite in APA without a DOI-registry lookup:
+ * a DOI, structured author names (surname and given names), a year, a title, a venue, and for
+ * journal articles the volume and page range. Anything less is resolved through Crossref.
+ */
+export function isCiteReady(r: ScholarlyRecord): boolean {
+  if (!hasCompleteMetadata(r) || !r.doi || !r.venue?.trim()) return false;
+  if (!r.authors.every((a) => a.family?.trim() && a.given?.trim())) return false;
+  if (r.type === "journal-article") return !!(r.volume && r.pages);
+  if (r.type === "book" || r.type === "book-chapter") return !!r.publisher;
+  return false; // other types: let the registry say what they are
+}
+
 export function cleanPages(p?: string | null): string | undefined {
   if (!p) return undefined;
   const s = String(p).trim().replace(/\s*[-‐‑‒–—]+\s*/g, "–");

@@ -66,6 +66,8 @@ export interface SectionState extends OutlineSection {
   attempts: number;
   /** Regenerations triggered by the reference-coverage check. */
   revisions: number;
+  /** LLM rewrites so far (citation fixes and coverage revisions together); capped per section. */
+  rewrites?: number;
   /** Feedback for the next attempt (validator issues or keys that must be cited). */
   issues: string[];
   mustCite: string[];

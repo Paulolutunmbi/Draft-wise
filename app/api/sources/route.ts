@@ -1,4 +1,4 @@
-import { NextResponse } from "next/server";
+import { after, NextResponse } from "next/server";
 import { z } from "zod";
 import { errorResponse } from "@/lib/api";
 import { buildCitationIndex } from "@/lib/scholarly/apa";
@@ -18,6 +18,7 @@ export async function GET(req: Request) {
     const url = new URL(req.url);
     const { q, n } = Query.parse({ q: url.searchParams.get("q"), n: url.searchParams.get("n") ?? undefined });
     const result = await aggregateSources(keywordQuery(q), { count: n });
+    if (result.cached) after(() => result.cached); // finish the cache write after responding
     const index = buildCitationIndex(result.sources.map((s, i) => ({ ...s, key: `S${i + 1}` })));
     return NextResponse.json({
       query: result.query,

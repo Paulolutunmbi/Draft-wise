@@ -29,7 +29,8 @@ export interface ScholarlyRecord {
   providerRank?: number;
 }
 
-export type VerifiedVia = "crossref" | "doi.org" | "user";
+/** "openalex": the DOI's OpenAlex record already had complete, citable metadata, so no lookup was needed. */
+export type VerifiedVia = "crossref" | "doi.org" | "openalex" | "user";
 
 /** A record whose metadata was confirmed against an authority and is complete enough to cite. */
 export interface VerifiedSource extends ScholarlyRecord {
