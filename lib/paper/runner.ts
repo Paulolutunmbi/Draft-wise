@@ -3,8 +3,9 @@ import { after } from "next/server";
 import { holdsSlot, keepsSlot, pickJobsToStart, SLOT_STALE_MS, type SlotJob } from "@/lib/batch/concurrency";
 import { ConfigError, connectDb } from "@/lib/db";
 import { env } from "@/lib/env";
+import { CapacityError } from "@/lib/llm/limits";
 import { Paper, type PaperRecord } from "@/lib/models/Paper";
-import { FatalJobError, runStep } from "./pipeline";
+import { FatalJobError, recorderFor, reportPaperSummary, runStep } from "./pipeline";
 
 /**
  * Jobs run as a sequence of short, persisted steps (one LLM call each). A worker takes a lease,
@@ -18,8 +19,18 @@ import { FatalJobError, runStep } from "./pipeline";
  */
 
 const MAX_CONSECUTIVE_FAILURES = 4;
-/** Lease covers one step plus margin; renewed before every step. */
-const stepLease = () => env.llmTimeoutMs * 2 + 15_000;
+/**
+ * Lease covers one step plus margin; renewed before every step. The margin includes a minute for a
+ * Groq call waiting for room under its tokens-per-minute limit.
+ */
+const stepLease = () => env.llmTimeoutMs * 2 + 75_000;
+
+/**
+ * What a worker reads back before each step: everything the pipeline uses. The log and timing spans
+ * only grow and are never needed to run a step, so they stay in the database (on a slow link the
+ * full record took seconds to read).
+ */
+export const STEP_FIELDS = { log: 0, timings: 0 } as const;
 
 const SLOT_FIELDS = { status: 1, lockedUntil: 1, updatedAt: 1, startedAt: 1, createdAt: 1 } as const;
 type SlotDoc = Pick<PaperRecord, "_id" | "status" | "lockedUntil" | "updatedAt" | "startedAt" | "createdAt">;
@@ -41,7 +52,7 @@ async function acquire(id: string): Promise<PaperRecord | null> {
   const resumed = await Paper.findOneAndUpdate(
     { _id: id, status: "running", updatedAt: { $gt: staleBefore }, ...leaseFree },
     { $set: { lockedUntil: lease } },
-    { returnDocument: "after" },
+    { returnDocument: "after", projection: STEP_FIELDS },
   ).lean<PaperRecord>();
   if (resumed) return resumed;
 
@@ -56,7 +67,7 @@ async function acquire(id: string): Promise<PaperRecord | null> {
   const claimed = await Paper.findOneAndUpdate(
     { _id: id, $and: [{ $or: [{ status: "queued" }, { status: "running", updatedAt: { $lte: staleBefore } }] }, leaseFree] },
     { $set: { lockedUntil: lease, status: "running", startedAt: now, message: "Starting…" } },
-    { returnDocument: "after" },
+    { returnDocument: "after", projection: STEP_FIELDS },
   ).lean<PaperRecord>();
   if (!claimed) return null;
 
@@ -82,24 +93,30 @@ async function runJob(id: string, budgetMs: number): Promise<boolean> {
       paper = await Paper.findOneAndUpdate(
         { _id: id, status: "running" },
         { $set: { lockedUntil: new Date(Date.now() + stepLease()) } },
-        { returnDocument: "after" },
+        { returnDocument: "after", projection: STEP_FIELDS },
       ).lean<PaperRecord>();
     }
     return false;
   } catch (err) {
     const message = (err as Error).message || String(err);
-    const fatal = err instanceof FatalJobError || err instanceof ConfigError;
+    // Out of daily quota everywhere: retrying today won't help, and the message says so.
+    const fatal = err instanceof FatalJobError || err instanceof ConfigError || err instanceof CapacityError;
     const failures = (paper?.failures ?? 0) + 1;
     const at = new Date().toISOString();
     console.error(`[job ${id}] step failed (${failures}):`, err);
     if (fatal || failures >= MAX_CONSECUTIVE_FAILURES) {
       await Paper.updateOne(
         { _id: id },
-        { $set: { status: "failed", error: message, message: "Generation failed", lockedUntil: null }, $push: { log: { at, level: "error", message } } },
+        {
+          $set: { status: "failed", error: message, message: err instanceof CapacityError ? "Daily capacity reached" : "Generation failed", lockedUntil: null },
+          $push: { log: { at, level: "error", message } },
+        },
       );
+      if (paper) await reportPaperSummary(paper).catch(() => {});
       return true;
     }
     cooldownMs = Math.min(60_000, 5_000 * 2 ** failures);
+    recorderFor(id).add({ stage: "cooldown", label: "back-off after failed step", ms: cooldownMs, at: Date.now(), note: message.slice(0, 80) });
     await Paper.updateOne(
       { _id: id },
       {
