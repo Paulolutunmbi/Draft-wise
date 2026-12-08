@@ -1,4 +1,5 @@
 import "server-only";
+import { recordWait } from "@/lib/perf/timing";
 
 export class HttpError extends Error {
   constructor(
@@ -28,6 +29,8 @@ export interface RetryOptions {
   giveUp?: (res: Response) => Promise<boolean>;
   /** Called before each wait: the retry about to happen (1-based), the delay, and the status (none for a network error). */
   onRetry?: (info: { attempt: number; retries: number; delayMs: number; status?: number }) => void;
+  /** Awaited before every attempt, retries included (e.g. to wait for room under a requests-per-minute limit). */
+  beforeAttempt?: () => Promise<void>;
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -69,10 +72,12 @@ export async function fetchWithRetry(
     label = new URL(url).host,
     giveUp,
     onRetry,
+    beforeAttempt,
   } = opts;
 
   for (let attempt = 0; ; attempt++) {
     let res: Response;
+    await beforeAttempt?.();
     try {
       res = await fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
     } catch (err) {
@@ -81,18 +86,22 @@ export async function fetchWithRetry(
       }
       const delayMs = backoff(attempt, baseDelayMs, maxDelayMs);
       onRetry?.({ attempt: attempt + 1, retries, delayMs });
+      recordWait("retry", delayMs);
       await sleep(delayMs);
       continue;
     }
 
     if (!isRetryableStatus(res.status) || attempt >= retries) return res;
-    if (giveUp && (await giveUp(res.clone()).catch(() => false))) return res;
+    const copy = giveUp ? res.clone() : undefined;
+    if (giveUp && (await giveUp(copy!).catch(() => false))) return res;
 
     const retryAfter = parseRetryAfter(res.headers.get("retry-after"));
     if (retryAfter !== undefined && retryAfter > maxRetryAfterMs) return res; // too long to wait inside a request
-    await res.body?.cancel().catch(() => {});
+    // A cloned body is a tee: cancelling one branch only settles once the other is cancelled (or read) too.
+    await Promise.all([res.body?.cancel().catch(() => {}), copy?.body?.cancel().catch(() => {})]);
     const delayMs = retryAfter ?? backoff(attempt, baseDelayMs, maxDelayMs);
     onRetry?.({ attempt: attempt + 1, retries, delayMs, status: res.status });
+    recordWait(res.status === 429 ? "rateLimit" : "retry", delayMs);
     await sleep(delayMs);
   }
 }

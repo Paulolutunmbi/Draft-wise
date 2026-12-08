@@ -1,4 +1,5 @@
 import mongoose, { Schema, type Model, type Types } from "mongoose";
+import type { TimingEntry } from "@/lib/perf/timing";
 import type { KeyedSource } from "@/lib/scholarly/types";
 import type { JobStatus, LogEntry, PaperOptions, SectionState, Stage, ValidationReport } from "@/lib/paper/types";
 
@@ -30,6 +31,8 @@ export interface PaperRecord {
   references: string[];
   warnings: string[];
   error?: string;
+  /** Timing spans for each stage (instrumentation; see lib/perf/timing.ts). */
+  timings?: TimingEntry[];
   createdAt: Date;
   updatedAt: Date;
 }
@@ -56,6 +59,7 @@ const PaperSchema = new Schema(
     references: { type: [String], default: [] },
     warnings: { type: [String], default: [] },
     error: String,
+    timings: { type: [Schema.Types.Mixed], default: [] },
   },
   { timestamps: true, minimize: false },
 );
