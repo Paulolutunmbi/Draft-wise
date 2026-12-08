@@ -2,6 +2,7 @@ import "server-only";
 import type { PaperRecord } from "@/lib/models/Paper";
 import { sortReferenceEntries } from "@/lib/scholarly/apa";
 import { checkCitations, renderCitations, toBlocks } from "./citations";
+import { buildFigures, buildTables } from "./exhibits";
 import { citationIndexFor } from "./pipeline";
 import type { PaperSummary, PaperView } from "./view";
 
@@ -24,6 +25,7 @@ export function toPaperView(p: Lean): PaperView {
 
   return {
     id: String(p._id),
+    batchId: p.batchId ? String(p.batchId) : undefined,
     status: p.status,
     stage: p.stage,
     progress: p.progress,
@@ -58,6 +60,8 @@ export function toPaperView(p: Lean): PaperView {
         apa: e.reference,
       };
     }),
+    tables: done ? buildTables(refSources, p.sections ?? [], index) : [],
+    figures: done ? buildFigures(refSources) : [],
     warnings: p.warnings ?? [],
     validation: p.validation,
     log: (p.log ?? []).slice(-60),
@@ -66,7 +70,9 @@ export function toPaperView(p: Lean): PaperView {
   };
 }
 
-export function toPaperSummary(p: Pick<Lean, "_id" | "title" | "options" | "status" | "progress" | "createdAt">): PaperSummary {
+export function toPaperSummary(
+  p: Pick<Lean, "_id" | "title" | "options" | "status" | "progress" | "createdAt"> & Partial<Pick<Lean, "message" | "error" | "batchId">>,
+): PaperSummary {
   return {
     id: String(p._id),
     title: p.title,
@@ -74,6 +80,9 @@ export function toPaperSummary(p: Pick<Lean, "_id" | "title" | "options" | "stat
     paperType: p.options.paperType,
     status: p.status,
     progress: p.progress,
+    message: p.message ?? "",
+    error: p.error,
+    batchId: p.batchId ? String(p.batchId) : undefined,
     createdAt: new Date(p.createdAt).toISOString(),
   };
 }

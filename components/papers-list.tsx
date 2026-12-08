@@ -1,10 +1,11 @@
 "use client";
 
-import { FileArchive, Loader2, Plus } from "lucide-react";
+import { Loader2, Plus } from "lucide-react";
 import Link from "next/link";
 import { useEffect, useState } from "react";
+import { ZipDownload } from "@/components/downloads";
 import { Badge } from "@/components/ui/badge";
-import { Button, buttonVariants } from "@/components/ui/button";
+import { buttonVariants } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -62,15 +63,7 @@ export function PapersList() {
           <Checkbox checked={allSelected} onCheckedChange={(c) => setSelected(c ? new Set(done.map((p) => p.id)) : new Set())} disabled={!done.length} />
           Select all finished
         </label>
-        {selected.size ? (
-          <a href={`/api/export/zip?ids=${[...selected].join(",")}`} className={buttonVariants({ variant: "outline" })}>
-            <FileArchive className="size-4" /> Download {selected.size} as ZIP
-          </a>
-        ) : (
-          <Button disabled variant="outline">
-            <FileArchive className="size-4" /> Download as ZIP
-          </Button>
-        )}
+        <ZipDownload ids={[...selected]} label={selected.size ? `Download ${selected.size} as ZIP` : "Download as ZIP"} />
       </div>
       <Card className="divide-y gap-0 py-0">
         {papers.map((p) => (

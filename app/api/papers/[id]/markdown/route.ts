@@ -1,5 +1,6 @@
 import { ApiError, errorResponse, loadPaper } from "@/lib/api";
-import { fileSlug, paperToMarkdown } from "@/lib/paper/markdown";
+import { paperToMarkdown } from "@/lib/paper/markdown";
+import { attachmentHeader, paperTitle } from "@/lib/paper/filename";
 import { toPaperView } from "@/lib/paper/serialize";
 
 export async function GET(_req: Request, ctx: RouteContext<"/api/papers/[id]">) {
@@ -11,7 +12,7 @@ export async function GET(_req: Request, ctx: RouteContext<"/api/papers/[id]">) 
     return new Response(paperToMarkdown(view), {
       headers: {
         "Content-Type": "text/markdown; charset=utf-8",
-        "Content-Disposition": `attachment; filename="${fileSlug(view)}.md"`,
+        "Content-Disposition": attachmentHeader(paperTitle(view), "md"),
         "Cache-Control": "no-store",
       },
     });

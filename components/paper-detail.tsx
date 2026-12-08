@@ -1,10 +1,11 @@
 "use client";
 
-import { AlertTriangle, CheckCircle2, Circle, FileDown, FileText, Loader2, RotateCcw, ShieldCheck, Trash2, XCircle } from "lucide-react";
+import { AlertTriangle, CheckCircle2, Circle, FileText, Layers, Loader2, RotateCcw, ShieldCheck, Trash2, XCircle } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
 import { toast } from "sonner";
+import { PaperDownloads } from "@/components/downloads";
 import { ReferenceText } from "@/components/reference-text";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -47,6 +48,11 @@ export function PaperDetail({ id }: { id: string }) {
         </div>
         <h1 className="font-serif text-2xl font-semibold leading-tight tracking-tight sm:text-3xl">{paper.title ?? paper.options.topic}</h1>
         {paper.title ? <p className="text-sm text-muted-foreground">Topic: {paper.options.topic}</p> : null}
+        {paper.batchId ? (
+          <Link href={`/batches/${paper.batchId}`} className="inline-flex items-center gap-1 text-sm text-muted-foreground underline-offset-4 hover:underline">
+            <Layers className="size-3.5" /> All papers in this batch
+          </Link>
+        ) : null}
       </div>
 
       {error && running ? (
@@ -126,15 +132,15 @@ function ProgressCard({ paper }: { paper: PaperView }) {
 }
 
 function FailedCard({ paper }: { paper: PaperView }) {
-  const router = useRouter();
   const [busy, setBusy] = useState(false);
   async function retry() {
     setBusy(true);
     try {
-      const res = await fetch("/api/papers", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(paper.options) });
+      // Retries this paper in place (same id and batch); other papers are untouched.
+      const res = await fetch(`/api/papers/${paper.id}/retry`, { method: "POST" });
       const body = await res.json();
       if (!res.ok) throw new Error(body.error ?? "Could not restart");
-      router.push(`/papers/${body.id}`);
+      window.location.reload(); // reconnect the live progress stream
     } catch (e) {
       toast.error((e as Error).message);
       setBusy(false);
@@ -168,9 +174,7 @@ function DownloadCard({ paper }: { paper: PaperView }) {
         <CardTitle className="text-base">Download</CardTitle>
       </CardHeader>
       <CardContent className="flex flex-col gap-2">
-        <a href={`/api/papers/${paper.id}/pdf`} className={buttonVariants({ size: "lg" })}>
-          <FileDown className="size-4" /> PDF (APA 7)
-        </a>
+        <PaperDownloads id={paper.id} size="lg" stacked />
         <a href={`/api/papers/${paper.id}/markdown`} className={buttonVariants({ variant: "outline", size: "lg" })}>
           <FileText className="size-4" /> Markdown
         </a>
@@ -383,6 +387,56 @@ function PaperPreview({ paper }: { paper: PaperView }) {
               </ol>
             </section>
           ) : null}
+
+          {paper.tables.map((t) => (
+            <section key={`t${t.number}`} className="mt-12 border-t pt-8">
+              <p className="font-bold">Table {t.number}</p>
+              <p className="mb-3 italic">{t.title}</p>
+              <div className="overflow-x-auto">
+                <table className="w-full border-y border-foreground/70 font-sans text-sm">
+                  <thead>
+                    <tr className="border-b border-foreground/70">
+                      {t.columns.map((c) => (
+                        <th key={c} scope="col" className="px-2 py-1.5 text-left font-semibold">
+                          {c}
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {t.rows.map((r, j) => (
+                      <tr key={j}>
+                        {r.map((c, i) => (
+                          <td key={i} className="px-2 py-1 align-top">
+                            {c}
+                          </td>
+                        ))}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              {t.note ? (
+                <p className="mt-2 text-[15px]">
+                  <i>Note.</i> {t.note}
+                </p>
+              ) : null}
+            </section>
+          ))}
+
+          {paper.figures.map((f) => (
+            <figure key={`f${f.number}`} className="mt-12 border-t pt-8">
+              <p className="font-bold">Figure {f.number}</p>
+              <p className="mb-3 italic">{f.title}</p>
+              {/* eslint-disable-next-line @next/next/no-img-element -- server-rendered PNG, same bytes as the PDF/Word figure */}
+              <img src={`/api/papers/${paper.id}/figures/${f.number}`} alt={f.alt} width={1600} height={900} className="h-auto w-full rounded border bg-white" />
+              {f.note ? (
+                <figcaption className="mt-2 text-[15px]">
+                  <i>Note.</i> {f.note}
+                </figcaption>
+              ) : null}
+            </figure>
+          ))}
         </article>
       </CardContent>
     </Card>

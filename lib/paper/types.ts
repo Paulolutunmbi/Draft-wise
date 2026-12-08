@@ -86,3 +86,8 @@ export interface ValidationReport {
   regeneratedSections: string[];
   checkedAt: string;
 }
+
+/** What "Download all as ZIP" puts in the archive. */
+export const ZIP_FORMATS = ["pdf", "docx", "both"] as const;
+export type ZipFormat = (typeof ZIP_FORMATS)[number];
+export const ZIP_FORMAT_LABELS: Record<ZipFormat, string> = { pdf: "PDF only", docx: "Word only", both: "PDF and Word" };

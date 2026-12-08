@@ -1,5 +1,5 @@
 import { ApiError, errorResponse, loadPaper } from "@/lib/api";
-import { fileSlug } from "@/lib/paper/markdown";
+import { attachmentHeader, paperTitle } from "@/lib/paper/filename";
 import { toPaperView } from "@/lib/paper/serialize";
 import { renderPaperPdf } from "@/lib/pdf/PaperDocument";
 
@@ -15,7 +15,7 @@ export async function GET(_req: Request, ctx: RouteContext<"/api/papers/[id]">) 
     return new Response(pdf as BodyInit, {
       headers: {
         "Content-Type": "application/pdf",
-        "Content-Disposition": `attachment; filename="${fileSlug(view)}.pdf"`,
+        "Content-Disposition": attachmentHeader(paperTitle(view), "pdf"),
         "Cache-Control": "no-store",
       },
     });
