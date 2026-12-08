@@ -6,6 +6,10 @@ import type { JobStatus, LogEntry, PaperOptions, SectionState, Stage, Validation
 export interface PaperRecord {
   _id: Types.ObjectId;
   options: PaperOptions;
+  /** The batch this paper was queued in, if any. */
+  batchId?: Types.ObjectId | null;
+  /** When the job took a concurrency slot (queued → running). */
+  startedAt?: Date | null;
   status: JobStatus;
   stage: Stage;
   progress: number;
@@ -33,6 +37,8 @@ export interface PaperRecord {
 const PaperSchema = new Schema(
   {
     options: { type: Schema.Types.Mixed, required: true },
+    batchId: { type: Schema.Types.ObjectId, default: null, index: true },
+    startedAt: { type: Date, default: null },
     status: { type: String, enum: ["queued", "running", "done", "failed"], default: "queued", index: true },
     stage: { type: String, default: "sources" },
     progress: { type: Number, default: 0 },

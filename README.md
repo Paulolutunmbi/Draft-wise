@@ -1,6 +1,8 @@
 # Draftwise
 
-Draftwise drafts APA 7 papers that cite only real, DOI-verified scholarly sources. It searches the literature, writes one section at a time citing only the works it found (plus any references you paste), then checks the in-text citations against the reference list before it hands you a PDF.
+Draftwise drafts APA 7 papers that cite only real, DOI-verified scholarly sources. It searches the literature, writes one section at a time citing only the works it found (plus any references you paste), then checks the in-text citations against the reference list before it hands you a PDF or an editable Word file.
+
+**The flow:** enter a topic and a number of papers (1 to 20, default 3) → approve related topics (Draftwise suggests the requested number plus 5 spares, at least 8; a removed topic is replaced from the spares, and "Generate more topics" appears when they run out) → "Generate all approved papers" queues one job per topic → watch per-paper progress, retry any failed paper on its own, and download each paper as PDF or Word, or all of them as a ZIP.
 
 **Stack:** Next.js 16 (App Router, TypeScript), Tailwind CSS 4, shadcn/ui, MongoDB (Mongoose), and Next.js Route Handlers as the backend. There is no separate server. All API keys stay on the server.
 
@@ -16,7 +18,7 @@ You need:
 
 - **At least one LLM key.** `GROQ_API_KEY` and/or `GEMINI_API_KEY`. `TOPIC_PROVIDER` and `PAPER_PROVIDER` (`groq` or `gemini`) choose which one handles each task. If the chosen provider has no key, the other one is used.
 - **Groq models (optional).** `GROQ_TOPIC_MODEL` (default `openai/gpt-oss-20b`) handles topic suggestions. `GROQ_PAPER_MODEL` (default `openai/gpt-oss-120b`) handles outlines, sections and abstracts. Groq retires models without much notice, so check which ones your key can use with `GET https://api.groq.com/openai/v1/models`. Pick text-generation models only, not the whisper, orpheus, prompt-guard, safeguard or allam entries. `qwen/qwen3.8-27b` also works. These are reasoning models: the client keeps their reasoning out of the reply and adds 2,048 tokens of headroom to each request's limit. If Groq answers `404 model_not_found`, the server logs which variable to change and falls back to Gemini when `GEMINI_API_KEY` is set. Without a Gemini key, the request fails with that same message.
-- **Gemini models (optional).** `GEMINI_TOPIC_MODEL` (default `gemini-3.5-flash-lite`) handles topic suggestions. `GEMINI_PAPER_MODEL` (default `gemini-3.8-flash`) handles outlines, sections and abstracts. Google retires models for new projects, so check which ones your key can use with `GET https://generativelanguage.googleapis.com/v1beta/models`. A `models/` prefix is accepted. Pick text-generation models only. The image, tts, lyria, omni, transcribe, robotics, antigravity and deep-research models are rejected, and so are the `gemini-4-*` models, which are paid only. Gemini 3.x models are asked for a low thinking level, and each request's output limit gets 4,096 tokens of headroom for thinking. Thinking stays out of the parsed reply. If Gemini answers `404` "no longer available", the server logs a pointer to the models endpoint and the variable to change. The server also logs a clear message for a `429` that still fails after retries, and for a quota error saying the free tier has no quota for the model. In all three cases the call falls back to Groq (the matching `GROQ_TOPIC_MODEL` or `GROQ_PAPER_MODEL`) when `GROQ_API_KEY` is set. A call that is already a fallback is never sent back to the first provider.
+- **Gemini models (optional).** `GEMINI_TOPIC_MODEL` (default `gemini-3.5-flash-lite`) handles topic suggestions. `GEMINI_PAPER_MODEL` (default `gemini-3.8-flash`) handles outlines, sections and abstracts. Google retires models for new projects, so check which ones your key can use with `GET https://generativelanguage.googleapis.com/v1beta/models`. A `models/` prefix is accepted. Pick text-generation models only. The image, tts, lyria, omni, transcribe, robotics, antigravity and deep-research models are rejected, and so are the `gemini-4-*` models, which are paid only. Gemini 3.x models are asked for a low thinking level, and each request's output limit gets 4,096 tokens of headroom for thinking. Thinking stays out of the parsed reply. `429`, `500` and `503` (Gemini's "model is overloaded / high demand") are retried up to 5 times with exponential backoff and jitter (1 s, 2 s, 4 s, 8 s, 16 s, each scaled by a random 50–100%); every retry is logged as a warning. If Gemini answers `404` "no longer available", the server logs a pointer to the models endpoint and the variable to change. The server also logs a clear message for a `429`, `500` or `503` that still fails after the retries, and for a quota error saying the free tier has no quota for the model. In all these cases the call falls back to Groq (the matching `GROQ_TOPIC_MODEL` or `GROQ_PAPER_MODEL`) when `GROQ_API_KEY` is set. A call that is already a fallback is never sent back to the first provider.
 - **MongoDB.** A local `mongod` or a free Atlas cluster in `MONGODB_URI`.
 - **OpenAlex.** Set `OPENALEX_API_KEY`. Also set `CROSSREF_MAILTO` so your requests go to Crossref's faster "polite" pool.
 - **Semantic Scholar (optional).** Without `SEMANTIC_SCHOLAR_API_KEY` it is skipped silently.
@@ -32,7 +34,9 @@ POST /api/papers  ──► job saved in MongoDB (status: queued) ──► 202 
 UI: EventSource /api/papers/:id/stream  (falls back to polling GET /api/papers/:id)
 ```
 
-- **One paper per request.** `POST /api/papers` stores the job and returns its id right away. The work runs after the response is sent (`after()`, which maps to `waitUntil` on Vercel).
+- **One job per paper.** `POST /api/batches` stores one job per approved topic (`POST /api/papers` still creates a single one) and returns right away. The work runs after the response is sent (`after()`, which maps to `waitUntil` on Vercel).
+- **Limited concurrency.** At most `MAX_CONCURRENT_PAPERS` jobs (default 1, maximum 3) run at once across the whole app, because they share the same free-tier API keys. A queued job only takes a slot when one is free; the rest show "Waiting for a free generation slot". When a job ends, the oldest queued job starts in the same invocation if time is left, otherwise on the next status poll. If two workers claim the last slot at the same moment, both check afterwards and the later one goes back to the queue. A running job that hasn't changed for 5 minutes (its worker died and nobody is polling it) stops holding a slot.
+- **Retry one paper.** `POST /api/papers/:id/retry` resets only that failed paper (same id, same batch) to the queue. Finished papers in the batch are kept.
 - **Built to survive serverless timeouts.** Each step is saved to MongoDB before the next one starts. A worker holds a lease (`lockedUntil`) and keeps starting steps until its time budget runs out (`JOB_STEP_BUDGET_MS`, default 30 s). If a function is killed partway through, the lease expires and the next status poll or stream connection picks the job up again. At worst, one step runs twice. A transient failure (a 429 or 5xx after retries) backs off and retries. The job only fails after 4 consecutive failures, or straight away on a config error or when there are too few sources.
 - **Streaming progress.** The SSE endpoint sends a `paper` event every time the job changes, so sections show up as they are written. While the stream is open it also drives the job. It closes after about 50 s and `EventSource` reconnects on its own. If the stream keeps failing, the UI falls back to polling.
 
@@ -72,7 +76,7 @@ All HTTP calls go through `lib/http.ts`: per-attempt timeouts, exponential backo
 
 **Limits.** Verification proves that each source *exists* and that its metadata is correct. It cannot prove that every sentence fairly represents a source. Read the draft against the sources before you use it, and follow your institution's rules on AI assistance.
 
-## PDF and ZIP
+## PDF
 
 **PDF uses `@react-pdf/renderer`.** It renders in plain Node with no headless Chrome, so it works in a normal serverless function on Vercel, Netlify or any Node host. There is no 50 MB Chromium binary and no cold-start penalty.
 
@@ -82,36 +86,68 @@ The layout follows an APA 7 student paper:
 - page numbers in the header
 - double spacing and 0.5″ first-line indents
 - hanging indents in the references
+- the tables and figure (see below), each on its own page after the references
 
 It uses the PDF standard Times fonts, so there are no font files to ship. Those fonts only cover Latin-1 and typographic punctuation. Other characters are transliterated (`ł` → `l`), or replaced with `?` for non-Latin scripts. If you need full Unicode, register a TTF with `Font.register` in `lib/pdf/PaperDocument.tsx`.
 
 The alternative was Puppeteer with `@sparticuz/chromium`. It gives pixel-perfect HTML output, but it is heavy and slow to cold-start, so it wasn't worth it for a fixed document layout.
 
-**ZIP uses `jszip`** (pure JS, in memory). `GET /api/export/zip?ids=a,b` returns up to 20 finished papers. Each one gets its own folder with a PDF, a Markdown file and `references.txt`.
+## Word (.docx)
+
+`GET /api/papers/:id/docx` returns an editable Word file built with the [`docx`](https://www.npmjs.com/package/docx) package, in plain Node (no Word, LibreOffice or browser). `lib/docx/PaperDocx.ts` builds it from the **same `PaperView`** the PDF renders, in the same order (title page, abstract, body, references, tables, figures), so the two never differ in content.
+
+- Times New Roman 10 pt, double-spaced, US Letter with 1″ margins. Body paragraphs have a 0.5″ first-line indent.
+- Word's built-in **Title**, **Heading 1** and **Heading 2** styles, so the Navigation Pane lists every section.
+- Page number in the footer (a `PAGE` field, so Word keeps it right as you edit).
+- References with a 0.5″ hanging indent; journal names, volumes and book titles stay italic.
+- Full Unicode: text goes into the XML as UTF-8 and every script slot of the font is set, so names such as Łukasiewicz, Müller or Éclair are kept exactly. (The PDF still transliterates outside Latin-1; see above.)
+- Download filenames come from the paper title, sanitised (no `\ / : * ? " < > |` or control characters, at most 120 characters, cut at a word). The header carries an ASCII fallback plus the full UTF-8 name (`filename*`).
+
+### Tables and figures
+
+Every finished paper has two tables and one figure, built only from the verified source metadata and the paper's own citations. They add no model-written data.
+
+- **Table 1**, *Characteristics of the Sources Reviewed*: author(s), year, title and venue of every reference.
+- **Table 2**, *In-Text Citations by Section*: citations and distinct sources cited per section, with a total.
+- **Figure 1**, *Publication Years of the Sources Reviewed*: a bar chart (5-year bins once the years span more than 15).
+
+In Word the tables are **real, editable Word tables** (APA style: horizontal rules only, header row repeats across pages) with "Table n" / italic-title captions in the Caption style. In the PDF they are drawn with react-pdf views.
+
+**How charts are rendered.** react-pdf has no built-in chart support, and the deployment host can't be assumed to have a browser, `canvas`, native image libraries or system fonts. So `lib/charts/` draws the chart into an RGB raster in plain TypeScript (with a built-in 5×7 bitmap font for the labels) and encodes the PNG with Node's own `zlib`. It has no dependencies and no native code, so it renders identically on Vercel, Netlify or any Node host. The PDF and the Word file embed **the same PNG bytes** (1600×900 px, printed 6″ wide), and the web preview loads it from `GET /api/papers/:id/figures/:n`. In Word the figure carries alt text listing every value.
+
+## ZIP
+
+**ZIP uses `jszip`** (pure JS, in memory). `GET /api/export/zip?ids=a,b&format=pdf|docx|both` returns up to 20 finished papers, one file per paper and format, named after the paper title. The batch page and "My papers" let you choose **PDF only**, **Word only** or **both** (the default). Markdown is still available per paper from its page.
 
 ## API
 
 | Method & path | Purpose |
 | --- | --- |
-| `POST /api/topics` | `{ discipline, interests?, level }` → topic ideas (cached) |
+| `POST /api/topics` | `{ discipline, interests?, level, count?, exclude? }` → `count` topic ideas (cached unless `exclude` is given) |
 | `GET /api/sources?q=&n=` | Preview the verified sources for a topic |
+| `POST /api/batches` | `{ topic, requested, topics: [{ topic, searchQuery?, paperType }], ...settings }` → one job per topic → `202 { id, paperIds }` |
+| `GET /api/batches/:id` | Per-paper status of a batch (also starts queued papers when slots free up) |
 | `POST /api/papers` | Create one paper job → `202 { id }` |
 | `GET /api/papers` | List papers |
 | `GET /api/papers/:id` | Job status and paper so far (resumes a stalled job) |
 | `GET /api/papers/:id/stream` | SSE progress stream (also drives the job) |
-| `GET /api/papers/:id/pdf` · `/markdown` | Downloads |
+| `POST /api/papers/:id/retry` | Re-queue one failed paper in place |
+| `GET /api/papers/:id/pdf` · `/docx` · `/markdown` | Downloads |
+| `GET /api/papers/:id/figures/:n` | Figure n as PNG |
 | `DELETE /api/papers/:id` | Delete |
-| `GET /api/export/zip?ids=` | ZIP of finished papers |
+| `GET /api/export/zip?ids=&format=` | ZIP of finished papers (`pdf`, `docx` or `both`) |
 
 ## Testing
 
 ```bash
 npm test          # unit tests + an end-to-end pipeline test (all HTTP mocked, no keys or DB needed)
 npm run typecheck
-# Live check of the sources layer against the real OpenAlex/Crossref APIs, then a sample PDF:
+# Live check of the sources layer against the real OpenAlex/Crossref APIs, then a sample PDF + .docx:
 npx tsx --conditions=react-server scripts/smoke.ts "your topic" 8 sources.json
-npx tsx scripts/smoke-pdf.ts sources.json sample.pdf
+npx tsx scripts/smoke-pdf.ts sources.json sample.pdf   # also writes sample.docx
 ```
+
+Other suites: `tests/llm.test.ts` covers the Gemini 500/503 retries and the Groq fallback. `tests/batch.test.ts` covers the paper-count selector, topic replacement and the concurrency limit (including a simulated batch with racing workers). `tests/docx.test.ts` unzips a generated .docx and checks headings, tables, references, Unicode names, the figure, styles and the footer.
 
 The pipeline test plays a deliberately unreliable LLM. It cites a source that doesn't exist, leaves sources uncited, and cites inside the abstract. One of its DOIs doesn't resolve. The test asserts that the validator catches and repairs all of it.
 
@@ -129,7 +165,10 @@ components/          UI (shadcn/ui in components/ui)
 hooks/use-paper.ts   SSE + polling client
 lib/scholarly/       sources layer (OpenAlex, Crossref, Semantic Scholar, aggregator, APA)
 lib/llm/             Groq + Gemini over fetch, JSON helpers
-lib/paper/           prompts, pipeline (state machine), runner (leases), citations/validator
+lib/paper/           prompts, pipeline (state machine), runner (leases + concurrency), citations/validator, exhibits (tables/figures)
+lib/batch/           paper-count selector, topic pool, concurrency rules (pure, unit-tested)
 lib/pdf/             react-pdf document
+lib/docx/            Word document (docx package)
+lib/charts/          dependency-free PNG chart renderer shared by PDF and Word
 lib/models/          Mongoose models
 ```

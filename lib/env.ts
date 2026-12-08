@@ -1,4 +1,5 @@
 import "server-only";
+import { parseMaxConcurrent } from "@/lib/batch/concurrency";
 
 export type LlmProvider = "groq" | "gemini";
 
@@ -76,5 +77,9 @@ export const env = {
   /** Timeout for a single LLM call (ms). */
   get llmTimeoutMs() {
     return int("LLM_TIMEOUT_MS", 50_000);
+  },
+  /** Papers generated at the same time across the app (MAX_CONCURRENT_PAPERS, default 1, max 3). */
+  get maxConcurrentPapers() {
+    return parseMaxConcurrent(process.env.MAX_CONCURRENT_PAPERS);
   },
 };

@@ -116,12 +116,14 @@ The abstract must summarise only what the paper actually says. Do not include ci
   return { system, prompt };
 }
 
-export function topicPrompt(input: { discipline: string; interests?: string; level: string; count: number }) {
+export function topicPrompt(input: { discipline: string; interests?: string; level: string; count: number; exclude?: string[] }) {
   const system = `You are an experienced academic advisor who suggests focused, researchable paper topics that are well supported by published scholarly literature. Respond with a single JSON object only.`;
-  const prompt = `Suggest ${input.count} paper topics.
+  const exclude = (input.exclude ?? []).slice(0, 60);
+  const prompt = `Suggest ${input.count} distinct paper topics, each a different angle on the subject below.
 
-Discipline / course: ${input.discipline}
+Subject (a topic, discipline or course): ${input.discipline}
 ${input.interests ? `Student interests or angle: ${input.interests}\n` : ""}Academic level: ${input.level}
+${exclude.length ? `\nThese topics were already suggested. Do NOT repeat them or offer close variants:\n${exclude.map((t) => `- ${t}`).join("\n")}\n` : ""}
 
 Return JSON:
 { "topics": [ { "title": "specific topic phrased as a paper title or research question", "description": "1-2 sentences on the angle and why it is researchable", "searchQuery": "3-6 keyword search query for scholarly databases", "paperType": "research-paper | literature-review | argumentative-essay | report" } ] }
