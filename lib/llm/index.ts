@@ -160,6 +160,19 @@ export function isFreeTierNoQuota(body: string): boolean {
   return /free[_ -]?tier/i.test(body) && /limit["']?\s*[:=]\s*["']?0(?![\d.])|no quota/i.test(body);
 }
 
+/**
+ * Retry policy for Gemini. 429, 500 and 503 ("model is overloaded / high demand") are transient:
+ * each is retried up to `retries` times with exponential backoff and jitter
+ * (base·2^n capped at maxDelayMs, times 50–100%) before the call falls back to Groq. Mutable so
+ * tests can shrink the delays.
+ */
+export const geminiRetryPolicy = { retries: 5, baseDelayMs: 1_000, maxDelayMs: 16_000 };
+
+/** Server-side statuses that mean "Gemini is busy, try again", not "this request is wrong". */
+export function isGeminiOverloaded(status: number): boolean {
+  return status === 500 || status === 503;
+}
+
 /** Gemini models found unusable during this process (retired, no free quota, not text); skipped while a fallback exists. */
 const unusableGeminiModels = new Set<string>();
 
@@ -211,10 +224,12 @@ async function completeGemini(o: CompleteOptions, allowFallback = true): Promise
     },
     {
       label: "Gemini",
-      retries: 3,
+      ...geminiRetryPolicy,
       timeoutMs: env.llmTimeoutMs,
       maxRetryAfterMs: 20_000,
       giveUp: async (r) => isFreeTierNoQuota(await r.text()),
+      onRetry: ({ attempt, retries, delayMs, status }) =>
+        console.warn(`[llm] Gemini ${status ?? "network error"} for "${model}"; retry ${attempt}/${retries} in ${(delayMs / 1000).toFixed(1)}s.`),
     },
   );
   if (!res.ok) {
@@ -232,8 +247,13 @@ async function completeGemini(o: CompleteOptions, allowFallback = true): Promise
       return geminiFailed(o, message, new ConfigError(message), allowFallback, model);
     }
     if (res.status === 429) {
-      const message = `Gemini rate limit or quota exceeded for model "${model}" (429), still failing after retries.`;
+      const message = `Gemini rate limit or quota exceeded for model "${model}" (429), still failing after ${geminiRetryPolicy.retries} retries.`;
       return geminiFailed(o, message, new HttpError(`${message} ${short(body)}`, 429), allowFallback);
+    }
+    if (isGeminiOverloaded(res.status)) {
+      // Transient: no model is marked unusable, so the next call tries Gemini again.
+      const message = `Gemini is overloaded for model "${model}" (${res.status}${/high demand/i.test(body) ? ' "high demand"' : ""}), still failing after ${geminiRetryPolicy.retries} retries.`;
+      return geminiFailed(o, message, new HttpError(`${message} ${short(body)}`, res.status), allowFallback);
     }
     throw new HttpError(`Gemini responded ${res.status}: ${short(body)}`, res.status);
   }

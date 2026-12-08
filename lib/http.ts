@@ -26,11 +26,14 @@ export interface RetryOptions {
    * return it (e.g. a quota error that no amount of waiting will fix).
    */
   giveUp?: (res: Response) => Promise<boolean>;
+  /** Called before each wait: the retry about to happen (1-based), the delay, and the status (none for a network error). */
+  onRetry?: (info: { attempt: number; retries: number; delayMs: number; status?: number }) => void;
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-function backoff(attempt: number, base: number, max: number): number {
+/** Exponential backoff with jitter: base·2^attempt capped at max, then scaled by a random 50–100%. */
+export function backoff(attempt: number, base: number, max: number): number {
   const exp = Math.min(max, base * 2 ** attempt);
   return Math.round(exp * (0.5 + Math.random() * 0.5)); // jitter
 }
@@ -65,6 +68,7 @@ export async function fetchWithRetry(
     maxRetryAfterMs = 30_000,
     label = new URL(url).host,
     giveUp,
+    onRetry,
   } = opts;
 
   for (let attempt = 0; ; attempt++) {
@@ -75,7 +79,9 @@ export async function fetchWithRetry(
       if (attempt >= retries) {
         throw new Error(`${label}: request failed after ${attempt + 1} attempts: ${(err as Error).message}`);
       }
-      await sleep(backoff(attempt, baseDelayMs, maxDelayMs));
+      const delayMs = backoff(attempt, baseDelayMs, maxDelayMs);
+      onRetry?.({ attempt: attempt + 1, retries, delayMs });
+      await sleep(delayMs);
       continue;
     }
 
@@ -85,7 +91,9 @@ export async function fetchWithRetry(
     const retryAfter = parseRetryAfter(res.headers.get("retry-after"));
     if (retryAfter !== undefined && retryAfter > maxRetryAfterMs) return res; // too long to wait inside a request
     await res.body?.cancel().catch(() => {});
-    await sleep(retryAfter ?? backoff(attempt, baseDelayMs, maxDelayMs));
+    const delayMs = retryAfter ?? backoff(attempt, baseDelayMs, maxDelayMs);
+    onRetry?.({ attempt: attempt + 1, retries, delayMs, status: res.status });
+    await sleep(delayMs);
   }
 }
 

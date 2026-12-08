@@ -1,7 +1,8 @@
 /**
  * LLM client: Groq model selection per task, reasoning-model request shape, JSON parsing with
  * reasoning output, the 404 model_not_found → Gemini fallback, Gemini model selection and thinking
- * limits, and the Gemini 404 / 429 / free-tier-quota → Groq fallback. HTTP is mocked at fetch.
+ * limits, the Gemini 404 / 429 / free-tier-quota → Groq fallback, and 500/503 retries with backoff
+ * before the Groq fallback. HTTP is mocked at fetch.
  */
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, describe, it } from "node:test";
@@ -14,7 +15,9 @@ import {
   geminiModelProblem,
   groqReasoningParams,
   GROQ_REASONING_HEADROOM,
+  geminiRetryPolicy,
   isFreeTierNoQuota,
+  isGeminiOverloaded,
   stripThinking,
 } from "@/lib/llm";
 
@@ -52,12 +55,18 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
 const ENV_KEYS = ["GROQ_API_KEY", "GEMINI_API_KEY", "GROQ_TOPIC_MODEL", "GROQ_PAPER_MODEL", "GEMINI_TOPIC_MODEL", "GEMINI_PAPER_MODEL"];
 const saved = Object.fromEntries(ENV_KEYS.map((k) => [k, process.env[k]]));
 const realConsoleError = console.error;
+const realConsoleWarn = console.warn;
+let warnings: string[] = [];
+// No real waiting between retries in tests.
+Object.assign(geminiRetryPolicy, { baseDelayMs: 1, maxDelayMs: 4 });
 let errors: string[] = [];
 
 beforeEach(() => {
   calls = [];
   errors = [];
+  warnings = [];
   console.error = (...args: unknown[]) => void errors.push(args.join(" "));
+  console.warn = (...args: unknown[]) => void warnings.push(args.join(" "));
   process.env.GROQ_API_KEY = "test-key";
   delete process.env.GEMINI_API_KEY;
   delete process.env.GROQ_TOPIC_MODEL;
@@ -70,6 +79,7 @@ beforeEach(() => {
 
 afterEach(() => {
   console.error = realConsoleError;
+  console.warn = realConsoleWarn;
   for (const k of ENV_KEYS) {
     if (saved[k] === undefined) delete process.env[k];
     else process.env[k] = saved[k];
@@ -296,7 +306,7 @@ describe("gemini errors fall back to Groq", () => {
     geminiReply = () => geminiQuota("Resource has been exhausted (e.g. check quota). free_tier_requests, limit: 15");
 
     assert.equal(await complete({ ...gem, task: "paper" }), "hello");
-    assert.equal(geminiCalls().length, 4); // first attempt + 3 retries
+    assert.equal(geminiCalls().length, 6); // first attempt + 5 retries
     assert.equal(errors.length, 1);
     assert.match(errors[0], /rate limit or quota exceeded for model "gemini-busy-d" \(429\)/);
     assert.match(errors[0], /Falling back to Groq/);
@@ -304,7 +314,7 @@ describe("gemini errors fall back to Groq", () => {
     // A rate limit is transient, so the model is tried again next time.
     calls = [];
     await complete({ ...gem, task: "paper" });
-    assert.equal(geminiCalls().length, 4);
+    assert.equal(geminiCalls().length, 6);
   });
 
   it("429 without a Groq key: a retryable HttpError, not a config error", async () => {
@@ -331,5 +341,97 @@ describe("gemini errors fall back to Groq", () => {
     });
     assert.equal(geminiCalls().length, 1);
     assert.equal(groqCalls().length, 1);
+  });
+});
+
+describe("gemini 500/503 overload: retry with backoff, then Groq", () => {
+  const overloaded = (status: number) =>
+    json({ error: { code: status, message: "The model is overloaded due to high demand. Please try again later.", status: "UNAVAILABLE" } }, status);
+
+  beforeEach(() => {
+    process.env.GEMINI_API_KEY = "g-key";
+  });
+
+  it("treats only 500 and 503 as overload", () => {
+    assert.ok(isGeminiOverloaded(503));
+    assert.ok(isGeminiOverloaded(500));
+    for (const s of [400, 404, 429, 501, 502]) assert.ok(!isGeminiOverloaded(s), String(s));
+  });
+
+  it("recovers when Gemini answers within the retries, without touching Groq", async () => {
+    let n = 0;
+    geminiReply = () => (++n <= 3 ? overloaded(503) : geminiOk([{ text: "from gemini" }]));
+    assert.equal(await complete({ ...gem, task: "paper" }), "from gemini");
+    assert.equal(geminiCalls().length, 4);
+    assert.equal(groqCalls().length, 0);
+    assert.equal(errors.length, 0);
+    assert.equal(warnings.length, 3);
+    assert.match(warnings[0], /Gemini 503 .*retry 1\/5/);
+  });
+
+  for (const status of [503, 500]) {
+    it(`${status}: retries 5 times, then falls back to Groq once with a clear log line`, async () => {
+      process.env.GEMINI_PAPER_MODEL = "gemini-busy-g";
+      process.env.GROQ_PAPER_MODEL = "openai/gpt-oss-120b";
+      geminiReply = () => overloaded(status);
+
+      assert.equal(await complete({ ...gem, task: "paper" }), "hello");
+      assert.equal(geminiCalls().length, 6, "first attempt + 5 retries");
+      assert.equal(groqCalls().length, 1);
+      assert.equal(groqCalls()[0].body.model, "openai/gpt-oss-120b");
+      assert.equal(warnings.length, 5);
+      assert.equal(errors.length, 1);
+      assert.ok(errors[0].includes(`Gemini is overloaded for model "gemini-busy-g" (${status} "high demand"), still failing after 5 retries`), errors[0]);
+      assert.match(errors[0], /Falling back to Groq \(GROQ_PAPER_MODEL=openai\/gpt-oss-120b\)/);
+
+      // Overload is transient: the next call tries Gemini again.
+      calls = [];
+      await complete({ ...gem, task: "paper" });
+      assert.equal(geminiCalls().length, 6);
+    });
+  }
+
+  it("uses GROQ_TOPIC_MODEL for topic calls", async () => {
+    process.env.GROQ_TOPIC_MODEL = "qwen/qwen3.8-27b";
+    geminiReply = () => overloaded(503);
+    await complete({ ...gem, task: "topic" });
+    assert.equal(groqCalls()[0].body.model, "qwen/qwen3.8-27b");
+  });
+
+  it("never loops back to Gemini when the Groq fallback also fails", async () => {
+    geminiReply = () => overloaded(503);
+    groqReply = () => json({ error: { message: "groq is down" } }, 503);
+    await assert.rejects(complete({ ...gem, task: "paper" }), (err: Error & { status?: number }) => {
+      assert.equal(err.name, "HttpError");
+      assert.match(err.message, /Groq responded 503/);
+      return true;
+    });
+    assert.equal(geminiCalls().length, 6);
+    assert.equal(groqCalls().length, 4, "Groq's own retries only"); // Groq: first attempt + 3 retries
+  });
+
+  it("without a Groq key: a retryable HttpError carrying the status", async () => {
+    delete process.env.GROQ_API_KEY;
+    geminiReply = () => overloaded(503);
+    await assert.rejects(complete({ ...gem, task: "paper" }), (err: Error & { status?: number }) => {
+      assert.equal(err.name, "HttpError");
+      assert.equal(err.status, 503);
+      return true;
+    });
+    assert.match(errors[0], /Set GROQ_API_KEY to fall back to Groq/);
+  });
+
+  it("backoff grows exponentially with jitter and is capped", async () => {
+    const { backoff } = await import("@/lib/http");
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const exp = 1000 * 2 ** attempt;
+      for (let i = 0; i < 50; i++) {
+        const d = backoff(attempt, 1000, 16_000);
+        assert.ok(d >= exp * 0.5 && d <= exp, `attempt ${attempt}: ${d}`);
+      }
+    }
+    assert.ok(backoff(10, 1000, 16_000) <= 16_000);
+    const samples = new Set(Array.from({ length: 20 }, () => backoff(3, 1000, 16_000)));
+    assert.ok(samples.size > 1, "jitter varies the delay");
   });
 });
